@@ -1,0 +1,74 @@
+# cspell configuration -- spell-check the project's own sources.
+# `words` covers the SSO/OIDC/Kiro jargon that recurs across the project. Strings
+# quoted verbatim from the German consent pages are NOT listed here: the checker is
+# switched off around them (`cspell:disable` / `cspell:enable`) so that one-off
+# foreign wording does not become project vocabulary.
+# The list is kept exhaustive so that `cspell lint --locale en-US` reports zero
+# issues on a clean tree: any hit is then a real misspelling -- which is what makes
+# it usable for catching British spellings.
+version: '0.2'
+language: en
+ignorePaths:
+  - '*.png'
+  - .venv/**
+  - uv.lock
+  - sched.log*
+  - sched.out*
+words:
+  # project / tooling jargon
+  - automatable
+  - autouse
+  - delenv
+  - Forcelist
+  - FORCELIST
+  - preflights
+  - SUBKEY
+  - unlaunchable
+  - awsccc
+  - awscccp
+  - awsui
+  - AADSTS
+  - Cloudscape
+  - dsregcmd
+  - testid
+  - testids
+  - fromisoformat
+  - isoformat
+  - stdlib
+  - timespec
+  - boto
+  - botocore
+  - codewhisperer
+  - dataclass
+  - docstring
+  - docstrings
+  - domcontentloaded
+  - FURB
+  - isort
+  - mccabe
+  - pycodestyle
+  - pylint
+  - pyupgrade
+  - refurb
+  - tryceratops
+  - kiro
+  - kirocli
+  - localappdata
+  - mypy
+  - noqa
+  - pkce
+  - addopts
+  - caplog
+  - excinfo
+  - pycache
+  - pytest
+  - testpaths
+  - pyproject
+  - retryability
+  - sched
+  - SonarQube
+  - SSOOIDC
+  - undecryptable
+  - unparseable
+  - venv
+  - winget

@@ -1,0 +1,79 @@
+[project]
+name = "kirov-session-manager"
+version = "0.1.0"
+description = "Keep an AWS Kiro CLI SSO-OIDC session alive: mint fresh refresh tokens hands-off via a dedicated Chrome profile"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "boto3>=1.43.53",
+    "playwright>=1.49.1",
+]
+
+[project.scripts]
+kirov-session-manager = "kirov_session_manager.session:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kirov_session_manager"]
+
+[dependency-groups]
+dev = [
+    "boto3-stubs[sso-oidc]>=1.43.54",
+    "mypy>=2.3.0",
+    "pytest>=9.1.1",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.15.22",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The >=80% coverage gate applies to the whole package; because it always
+# runs, new code has to arrive tested to keep the build green.
+addopts = "-q --cov=kirov_session_manager --cov-report=term-missing --cov-fail-under=80"
+
+[tool.coverage.report]
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "if __name__ == '__main__':",
+]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src", "tests"]
+mypy_path = ["src", "tests"]
+# src-layout package
+explicit_package_bases = true
+strict = true
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# Well-established families (SonarQube-style coverage, serverless): bugbear (B),
+# mccabe complexity (C90), pycodestyle (E/W), isort (I), pylint (PL), ruff-native
+# (RUF), bandit security (S), simplify (SIM), tryceratops (TRY -- incl. TRY400:
+# no `log.error` inside `except` blocks; expected failures log via the
+# log_expected_failure helper), pyupgrade (UP), refurb (FURB).
+# Deliberately NOT selected: Q/COM (conflict with the formatter), D/EM/FBT/ARG
+# (style opinions with little defect-finding value here).
+# Other deliberate deviations are suppressed per line (`# noqa: <rule>`), not globally.
+extend-select = ["B", "C90", "E", "W", "I", "PL", "RUF", "S", "SIM", "TRY", "UP", "FURB"]
+ignore = [
+    "TRY003", # long, curated user-facing messages in raises are this tool's pervasive style
+    "S101",   # `assert` is the pytest idiom and pervasive in tests; production code contains no asserts
+]
+
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.pylint]
+max-args = 7
+max-branches = 15
+max-statements = 60
+
+[tool.ruff.format]
+quote-style = "single"

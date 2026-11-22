@@ -1,0 +1,680 @@
+# KiroV Session Manager (`src/kirov_session_manager/session.py`) — Architecture
+
+A small tool that keeps a **Kiro CLI** IAM Identity Center (SSO‑OIDC) session alive
+by minting a **fresh refresh token** and writing it into Kiro's local auth store,
+approving the required browser consent **hands‑off** through a dedicated Chrome
+profile.
+
+---
+
+## 1. Problem & motivation
+
+Kiro CLI authenticates via **AWS IAM Identity Center OIDC**. It holds two secrets:
+
+| Token | Lifetime | Who refreshes it |
+| -- | -- | -- |
+| **access token** | ~1 hour | Kiro auto‑refreshes it using the refresh token |
+| **refresh token** | fixed max (the IdC "maximum session duration") | nobody — it does **not** rotate |
+
+The critical finding that motivates this tool:
+
+> **The `refresh_token` grant does NOT rotate the refresh token.** Calling
+> `sso-oidc create-token --grant-type refresh_token` returns a new access token but
+> the **same** refresh token (verified: identical SHA‑256). So a refresh can only
+> keep the access token alive *within* the refresh token's fixed window. Once the
+> refresh token hits its ceiling, the session dies and re‑authentication is required.
+
+Extending a session **beyond** that ceiling requires a **fresh
+authorization** (device or authorization‑code flow), which mints a brand‑new refresh
+token. This tool automates that fresh authorization so it can run unattended.
+
+---
+
+## 2. Where Kiro stores auth (data model)
+
+Kiro keeps auth in a SQLite DB (verified as the real source of truth — corrupting it
+logs Kiro out):
+
+```text
+%LOCALAPPDATA%\Kiro-Cli\data.sqlite3   →   table  auth_kv(key TEXT PRIMARY KEY, value TEXT)
+                                           table  state(key TEXT PRIMARY KEY, value)
+```
+
+Two `auth_kv` rows matter (note the upstream `odic` typo):
+
+- `kirocli:odic:device-registration` — the OIDC **client**:
+
+  ```json
+  { "client_id": "...", "client_secret": "...", "client_secret_expires_at": "ISO8601Z",
+    "oauth_flow": "Pkce", "region": "eu-central-1", "scopes": ["codewhisperer:completions", ...] }
+  ```
+
+- `kirocli:odic:token` — the **session tokens**:
+
+  ```json
+  { "access_token": "...", "refresh_token": "...", "expires_at": "ISO8601 Z",
+    "oauth_flow": "Pkce", "region": "...", "scopes": [...], "start_url": "https://<org>.awsapps.com/start/" }
+  ```
+
+  On `expires_at`, kiro-cli's own writer uses 7‑digit‑fraction `...Z`, but its
+  **parser is RFC3339‑tolerant** (verified twice: past values in both the
+  fraction‑less `...Z` and the `+00:00` offset forms were parsed, triggered a
+  refresh, and were rewritten normally — the registration row's date parses the
+  same way). So this tool uses the **stdlib with no custom format strings at all**:
+  writes via `datetime.isoformat(timespec='seconds')`, reads via
+  `datetime.fromisoformat` (which also truncates kiro's 7th fraction digit).
+
+One `state` row matters — the selected **Q Developer profile**, which kiro-cli
+attaches as `profileArn` to every chat request:
+
+- `api.codewhisperer.profile` (JSON, snake_case per kiro-cli's `AuthProfile` struct):
+
+  ```json
+  { "arn": "arn:aws:codewhisperer:<region>:<account>:profile/<id>", "profile_name": "..." }
+  ```
+
+  kiro-cli establishes this at `login` by calling
+  `AmazonCodeWhispererService.ListAvailableProfiles`; without it a chat request is
+  rejected with `ValidationException: profileArn is required for this request`. A
+  PKCE renewal mints a working token but leaves this row missing after a prior
+  `logout`, so `_ensure_profile` restores it (see §4) — otherwise chat stays broken
+  even though `status` shows a valid session.
+
+`kiro-cli logout` **deletes both `auth_kv` rows and the profile `state` row** (the
+tables/DB remain).
+
+**Verified runtime behavior:** a **running** Kiro process re‑reads the token row from
+`data.sqlite3` when it refreshes the access token. If a fresh refresh token is written
+to disk, the live session picks it up on its next refresh — no restart needed. (Proven
+by forcing an in‑session refresh while the process's in‑memory refresh token was
+garbage; the refresh still succeeded and Kiro wrote a refreshed token back to disk.)
+
+---
+
+## 3. High‑level design
+
+```mermaid
+flowchart TD
+    entry["kirov-session-manager (kiro/session.py)"]
+    entry -->|"read region / start_url / scopes<br/>(from auth_kv, else env defaults)"| branch{registration present?}
+
+    branch -->|yes| dev["DEVICE AUTHORIZATION FLOW<br/>(reuse Kiro's existing client)"]
+    branch -->|"no (post-logout)"| pkce["PKCE AUTHORIZATION-CODE FLOW<br/>(self-register like kiro-cli)"]
+
+    dev --> sda["start-device-authorization<br/>→ verificationUriComplete"]
+    sda --> approve["approve in DEDICATED Chrome profile<br/>(click consent buttons)"]
+    approve --> poll["poll create-token<br/>(device_code grant)"]
+
+    pkce --> reg["register-client (public,<br/>authorization_code + refresh_token,<br/>redirect_uris, issuer_url, scopes)"]
+    reg --> authz["open /authorize in DEDICATED profile,<br/>capture ?code= on localhost server"]
+    authz --> ct["create-token<br/>(authorization_code grant)"]
+
+    approve <-. shared dedicated profile .-> authz
+
+    poll --> write["write fresh token row (INSERT OR REPLACE)<br/>[+ registration row for PKCE]"]
+    ct --> write
+    write --> verify["verify: refresh rotated &<br/>access expiry in the future"]
+```
+
+### 3.1 Two flows, one goal
+
+- **Device Authorization flow** (registration present — the normal case). The device
+  flow needs no redirect URI, so Kiro's **already‑registered client is reused as‑is**;
+  only the **token row** is rewritten. Least disruptive.
+- **PKCE authorization‑code flow** (registration missing — after `kiro-cli logout`).
+  The tool **re‑registers a public client the same way kiro-cli does**
+  (`authorization_code` + `refresh_token` grants, a loopback `redirect_uri`, the
+  `issuer_url`, and the same scopes), drives the `/authorize` consent, and captures
+  the code on a localhost callback. Both the **registration row and token row** are
+  written.
+
+> **Verified:** a self‑registered public client with the codewhisperer scopes and **no
+> `entitledApplicationArn`** mints tokens the Kiro backend accepts (tested end‑to‑end
+> against `kiro-cli profile`). An earlier attempt that registered a *device‑code* client
+> did **not** work; replicating kiro-cli's **PKCE** registration is what matters.
+
+### 3.2 The dedicated Chrome profile — why
+
+Approval happens in a **dedicated Chrome profile** (`%LOCALAPPDATA%\kirov-session-manager\chrome-profile`,
+its own `--user-data-dir`, driven via Playwright with `channel="chrome"`). This was
+chosen after ruling out the alternatives on modern Windows/Chrome:
+
+| Approach | Why it was rejected |
+| -- | -- |
+| Extract cookies from the main Chrome profile | Chrome holds an exclusive lock while running; **App‑Bound Encryption** (v20 cookies) makes them undecryptable outside Chrome. |
+| Attach to the running Chrome via CDP | Chrome ≥136 **ignores `--remote-debugging-port` on the Default profile**. |
+| Bind Playwright to the **Default** profile | Profile lock — can't run while the user's Chrome is open. |
+| **Dedicated profile (chosen)** | Separate `--user-data-dir` → no lock conflict; Chrome decrypts its own cookies; headless‑capable; SSO session persists between runs. |
+
+The profile's *persisted* session is an optimization, not a precondition. On an
+Entra‑joined machine the tool logs the profile in on demand — silently, from the
+device's Primary Refresh Token (§3.3) — so a fresh or lapsed profile is a valid
+starting point for every flow rather than an error. Measured against the real org: a
+brand‑new profile reaches the portal in ~11–13 s (headless and headed), and a full
+PKCE authorization including the consent click takes ~15–17 s.
+
+That removes the one failure mode no renewal could survive. `setup` is now a
+formality that normally asks nobody anything, and `renew` heals a lapsed session
+itself instead of stopping until a human runs `setup`.
+
+### 3.3 Enterprise SSO: why Playwright's default switches must be withheld
+
+The IdC start URL federates to the corporate IdP (Entra ID), whose **Conditional
+Access** policy requires a *compliant device*. On Windows, Chrome proves that by
+presenting the device's **Primary Refresh Token**, which it obtains through the
+policy‑force‑installed **Microsoft "Single Sign On" extension**
+(`ppnbnpeolgkicgegkbkbjmhlideopiji`, see `ExtensionInstallForcelist`).
+<!-- cspell:ignore ppnbnpeolgkicgegkbkbjmhlideopiji -->
+
+Playwright's default switch list is tuned for hermetic test browsers and disables
+exactly that machinery, so an otherwise‑correct login dead‑ends on the Conditional
+<!-- cspell:disable -->
+Access block page — *"You can't get there from here"* / *"Der Wechsel von hier nach
+dort ist nicht möglich"*
+<!-- cspell:enable -->
+(AADSTS `53000` / `53001`: sign‑in succeeds, then access is refused). The same login
+works in `kiro-cli login` only because that uses the **normal** Chrome profile, where the
+extension is live.
+
+`_launch` therefore passes these to `ignore_default_args` (`SSO_BLOCKING_DEFAULT_ARGS`):
+
+| Withheld switch | What it would break |
+| -- | -- |
+| `--disable-extensions` | Disables **all** extensions, force‑installed ones included → no PRT. |
+| `--disable-component-extensions-with-background-pages` | Same, for Chrome's bundled identity/signin component extensions. |
+| `--disable-background-networking` | Stops Chrome's extension **updater**, so on a *fresh* profile the extension is never downloaded in the first place. |
+| `--disable-component-update` | Blocks the component updater the extension install path leans on. |
+
+Because Chrome force‑installs asynchronously (moments *after* the browser is
+usable), navigating straight to the start URL on a fresh profile is a race against
+the install. `_await_sso_extension` closes it, bounded by
+`Config.sso_extension_timeout_seconds`, and it is never fatal — a missing extension
+only downgrades to a warning that names this exact failure mode.
+
+**Readiness is Chrome's `ENABLED` verdict, not the presence of a directory.** This
+distinction is the difference between a silent login and a manual one:
+
+- `Extensions/<id>/` appears several seconds *before* the extension is usable, so a
+  directory check returns "ready" while the extension cannot yet carry the PRT. The
+  IdP then falls back to its own sign‑in form — a login that looks like an expired
+  session and sends the human to `setup` for no reason.
+- Chrome can flag the extension `DISABLE_CORRUPTED` (content verification). The
+  directory then exists **forever** while the extension never loads: Chrome
+  re‑downloads it on every launch and re‑flags it, piling up copies (`1.0.11_0` …
+  `1.0.11_14` were observed in one profile). Nothing recovers this in place.
+
+`_sso_extension_state` therefore reads `chrome://extensions-internals/`, which
+renders Chrome's extension registry as JSON — `registry_status` plus the
+`disable_reasons`, i.e. the authoritative answer. `attempt_silent_login` handles the
+corrupted case the only way that works: wipe the profile and retry once.
+
+### 3.4 Why `setup` used to hang after the window was closed
+
+VS Code's **JavaScript "auto attach"** exports `NODE_OPTIONS=--require …/ms-vscode.js-debug/bootloader.js`
+and `VSCODE_INSPECTOR_OPTIONS` into every integrated‑terminal process. Playwright's
+driver *is* a Node process, so it inherited them and started with a debugger attached —
+and a debugged Node process does not exit when its work is done: it prints
+`Waiting for the debugger to disconnect...` and blocks.
+
+The stall landed exactly where the user had just been told the command was finished
+("close the browser window"), so it read as a hang in this tool. `_detach_node_debugger`
+(called once from `main`) drops those variables before anything spawns Playwright,
+stripping only the js‑debug `--require` from `NODE_OPTIONS` so unrelated flags survive.
+Nothing here is ever debugged from the JavaScript side.
+
+Two supporting changes make the remaining (genuine, sub‑second) teardown legible:
+`do_setup` now logs **"Browser closed — saving the session…"** the instant the close is
+detected and closes the context explicitly, so Chrome's profile flush happens between
+two log lines instead of in silence; and the login prompt states that closing the window
+is the finish signal and that the command exits a moment later.
+
+---
+
+## 4. Component map (functions)
+
+The package is split into four modules under `kirov_session_manager`:
+**`session.py`** (the app: flows, auth store, state tracking, CLI — all boto and
+playwright specifics), **`config.py`** (the `Config` dataclass: every env-backed setting,
+defaults → `KIRO_*` env vars via `Config.from_env`, plus the timing settings
+(no env mappings as of now); `session.CONFIG` is the
+process-wide instance — CLI args have no env counterparts today, and if one ever
+does, `main()` sets the field directly), **`misc.py`** (pure-stdlib utilities: `configure_logging`,
+`log_expected_failure`, `sha12`, `parse_expiry`, `free_port`), and
+**`exceptions.py`** (the `ApplicationError` hierarchy, §7).
+
+Rather than catalog every function (the docstrings in `session.py` do that), this
+groups them by concern and records only the design rationale that isn't obvious from
+a signature:
+
+**Auth store & expiry tracking.** `open_store()` is a context manager over
+`data.sqlite3` yielding `(con, rows)` that always closes the connection — hand‑rolled
+because sqlite3's connection‑as‑CM only commits/rolls back, it does **not** close — and
+tolerates missing rows (post‑logout); `load_rows()` is its read‑only snapshot.
+`_tracked_refresh_expiry` / `_record_refresh_mint` maintain the sidecar state file
+(`KIRO_STATE`): neither the auth store nor the create‑token response reveals when the
+**refresh** token expires, so each mint records a fingerprint + derived expiry
+(`Config.refresh_ttl_hours`) and reads it back only when the fingerprint still matches
+(a token minted elsewhere, e.g. `kiro-cli login`, reads as "unknown"). The record write
+is non‑fatal — a failure just costs one extra mint on the next cold start.
+
+**Browser / consent flow (Playwright).** `attempt_silent_login` is the hands‑off
+login: launch the dedicated profile, wait for the SSO extension to be *enabled*
+(§3.3), open the start URL, and read a verdict. `_ensure_logged_in` composes it with
+the probe — probe first (a live session is the common case and the cheaper question),
+and attempt a login only on a genuine `LOGIN_REQUIRED`, since `BLOCKED` would be
+refused again and `UNKNOWN` means the real flow should just try. `do_setup` tries it
+first and only falls back to the **headed** interactive login (`manual=True` forces
+that; `reset=True` wipes the profile first), where it waits for the **window to close**
+rather than on `input()`, sidestepping the fragile sync‑Playwright + stdin interaction
+on Windows. `_ensure_profile_dir` replaced the old "is the profile established?" guard:
+a fresh profile is now valid everywhere, so the directory is simply created.
+`_profile_established` survives only to tell the human whether this is a first run.
+
+Every page verdict is a **positive sighting of markup** (`_login_verdict`): the
+portal's own test ids → `LIVE`; a **visible** email/password input
+(`_sign_in_form_visible`) → `LOGIN_REQUIRED`; Entra's device‑compliance error code on
+its refusal page (`_device_compliance_refused`, §4.1) → `BLOCKED`. Sign‑in *URLs* are
+deliberately not a signal — SSO re‑auth redirects
+transiently through them without ever painting a form, while a genuine logout does
+paint one, so the visible input needs no stability timer. `probe_profile_session`
+opens the start URL and returns `LIVE` / `LOGIN_REQUIRED` / `BLOCKED` / `UNKNOWN`,
+bounded by `Config.session_probe_timeout_seconds`; it spends no device‑authorization
+request and approves nothing, so `renew` (via `_preflight_profile`), the scheduler's
+`_scheduler_preflight`, and `status` (via `_sso_session_line`) can all ask "would a
+renewal work right now?" cheaply. Seeing none of the three is reported as `UNKNOWN`,
+never inferred to be `LIVE` — that inference reads an error page, an app landing page
+and a blank tab all as success. `status` is the one caller that only probes: it
+reports what *is*, and never logs the profile in as a side effect of being asked.
+
+`approve_in_dedicated` walks the device‑flow consent pages (`APPROVED` /
+`LOGIN_REQUIRED` / `UNKNOWN`) via `_approve_control` / `_consent_succeeded` (§4.1).
+`pkce_login` is the post‑logout recovery (register client + `/authorize` + loopback
+capture + `create-token`) and walks its consent page the same way; `_launch` and
+`free_port` are its Playwright / callback‑port helpers. `_launch` also withholds the
+Playwright default switches that would break enterprise SSO (§3.3), and
+`_detach_node_debugger` (from `main`) keeps VS Code's Node auto‑attach from making the
+driver block on exit (§3.4). `_dismiss_cookie_banner` runs before **every** consent
+click, not once per profile: the AWS banner returns on the next page, on a reload and
+in the next launch even though its `awsccc` cookies are already set, and on the portal
+landing page its Accept button is not rendered at all — leaving the overlay‑removal
+branch as the only one that works there.
+
+Every flow enters through `_launch_profile`, which is the only place that turns a
+launch failure into a typed error. That matters because the two failures look alike
+and want opposite advice: a profile someone **else** holds (`ChromeLaunchError` —
+"close the other browser and retry") versus a window that simply **went away**
+(`BrowserClosedError` — "nothing is wrong, re‑run"). Under `--headed` the window is
+visible and closing it is a thing people do, so a closed target is an *expected*
+outcome, not a bug: `_browser_closed` recognizes it and `approve_in_dedicated`,
+`pkce_login` and `do_setup` all report it as such rather than letting a raw
+`TargetClosedError` escape as a traceback or, worse, blaming a lock nobody holds.
+Playwright exports that class only from a private module, so it is matched by class
+**name** (its public, user‑visible surface) with the message as a fallback. The
+advisory flows — `probe_profile_session` and `_silent_login_attempt` — keep degrading
+to `UNKNOWN` instead: a closed browser must never be the reason a renewal does not
+happen.
+
+**OIDC calls (boto3).** `_oidc_client` builds the shared `sso-oidc` client
+`UNSIGNED` (bootstrap calls are unauthenticated, so no AWS credentials resolve).
+`start_device_auth` and `poll_token` wrap `start-device-authorization` / `create-token`;
+`poll_token` handles `AuthorizationPending` / `SlowDown` / `ExpiredToken` and reports
+progress. On timeout it raises `ApprovalTimeoutError`, but when the browser also never
+confirmed the approval `_renew_cycle` caps the poll to `unconfirmed_poll_cap_seconds`
+and remaps it to `ProfileNotReadyError` (expired SSO session → exit 8, "re-run setup").
+
+**Q Developer profile resolution.** `_ensure_profile` runs after each mint to restore
+the profile kiro-cli attaches as `profileArn` to every chat request (a `kiro-cli logout`
+wipes it, so a PKCE renewal must restore it or chat fails with `profileArn is required`).
+It skips when one is already stored (`_stored_profile`), otherwise lists the entitled
+profiles (`_list_available_profiles` — bearer‑authed `ListAvailableProfiles`, paginated,
+in the token's own region), picks one (`_select_profile` — the `KIRO_PROFILE_ARN` pin,
+else the sole profile, else the first with a warning), and writes it to the `state` table
+in the shape kiro-cli reads. Best‑effort: any HTTP/parse failure logs a warning and never
+fails the renewal.
+
+**Errors & retryability.** `ApplicationError` (+ subclasses) is the base for expected
+failures; each sets a `code` (exit code), `retryable`, and `human_recoverable` (§7).
+`_is_transient` classifies a boto failure for `retryable=`: network‑level (`BotoCoreError`)
+and throttling are transient, other API rejections answer the same on every retry.
+
+**CLI & scheduling.** `parse_args` builds the `setup` / `renew` / `status` subcommands
+(`-v` before or after; global config flags before the subcommand, §5.1), and
+`_apply_cli_overrides` overlays those flags onto `CONFIG` (CLI > env > default). `_renew_cycle` is the renewal body (check‑expiry gate on the
+refresh token → device vs PKCE branch → write → verify → record); `run_once` wraps it in
+`with open_store()`. `cmd_setup` / `cmd_renew` / `cmd_status` are the handlers —
+`cmd_renew` optionally loops every `--schedule` minutes, quick‑retrying *retryable*
+failures (a near‑expiry token can't wait a whole interval) up to `max_quick_retries`
+before exiting with the error's `code`; it probes the profile once via
+`_scheduler_preflight` before announcing the loop, and keeps polling rather than exiting
+on a *human‑recoverable* failure. `main` dispatches and hosts the **single**
+`KeyboardInterrupt` handler (exit `130`; context managers still close the browser on the
+way up). `configure_logging` and `log_expected_failure` keep logging uniform — the latter
+emits one clean ERROR line (traceback only in verbose mode), keeping `log.error` out of
+`except` blocks (ruff TRY400).
+
+### 4.1 Grounded consent selectors
+
+The IdC pages are **localized** — this instance renders **German** inside a
+`lang="en"` document — so matching the rendered labels would mean guessing the SSO
+user's display language. Every view is served by the same Cloudscape (awsui) sign‑in
+app on the **same route**, `<region>.signin.aws/platform/<directory>/login`, so
+neither the host nor the path tells the views apart; their own test ids do, and those
+are identical in every language. Dumped from the live pages (labels shown only to
+recognize a screenshot — nothing matches them):
+
+<!-- cspell:disable -->
+| View (flow) | Control | Markup | Observed label |
+| -- | -- | -- | -- |
+| device code (device flow) | container | `[data-testid="query-param-user-code"]` | *"Autorisierungsanforderung"* |
+| device code | **confirm** | `[data-testid="test-primary-button"]`, inside the container | *"Bestätigen und fortfahren"* |
+| device code | cancel | `[data-testid="test-cancel-button"]` | *"Abbrechen"* |
+| consent (PKCE flow) | **allow** | `[data-testid="allow-access-button"]` | *"Zugriff zulassen"* |
+| consent | deny | `[data-testid="deny-access-button"]` | *"Zugriff verweigern"* |
+| consent | details — the trap | `[data-testid="scope-expandable-link"]` | *"Details einblenden"* |
+| success | — | `[data-testid="consent-success-component"]` | *"Anforderung genehmigt"* |
+| portal (logged in) | — | `[data-testid="portal-header"]`, `accounts`, `applications` | — |
+<!-- cspell:enable -->
+
+The code names each approve control for what it **does**, because the ids are AWS's
+and do not say it themselves:
+
+| Constant | Selector | Logged as |
+| -- | -- | -- |
+| `CONFIRM_USER_CODE_SELECTOR` | `[data-testid="query-param-user-code"] [data-testid="test-primary-button"]` | `confirm the user code` |
+| `ALLOW_ACCESS_SELECTOR` | `[data-testid="allow-access-button"]` | `allow access` |
+
+`APPROVE_SELECTORS` pairs them as `(intent, selector)`; `_approve_control` returns the
+intent, so a log line reads `clicked the approve control: confirm the user code` rather
+than naming an attribute. `test-primary-button` is the sign‑in app's **generic** id for
+a view's primary action — it says "primary", not "confirm the user code" — which is
+why it is only ever looked up **inside** the device‑code view's own container: a
+primary button on any other view (a sign‑in step, an error view) cannot match.
+`allow-access-button` already names exactly one control, and the consent view's
+container carries no test id to scope it by. Both flows share the walker, so a device
+flow that is followed by the consent view gets its *allow* clicked as well.
+`approve_in_dedicated` still rules out a visible **sign‑in form first**, in both its
+wait loop and its click loop, as a second line of defense.
+
+`SUCCESS_SELECTOR` / `PORTAL_MARKER_SELECTOR` complete the set, and the sign‑in form is
+`input[type=email], input[type=password]` — all markup, none of it locale‑bound. There
+is deliberately **no label‑matching fallback behind them**, and no ids of a retired UI
+kept "just in case" (an id that is no longer served can only ever match something it
+was not written for): a tool that quietly falls back to guessing is worse than one that
+stops, because a mis‑click on a consent page is a *denied* authorization or an
+expanded accordion, and either way the renewal fails later and less clearly. If AWS
+renames these attributes the walker stops finding its controls, reports `UNKNOWN` with
+a diagnostic screenshot, and the constants above are what needs updating — loudly,
+once, in one place. (That is exactly what happened when AWS moved to the
+`signin.aws/platform` UI: the old approve ids stopped matching, the walker reported
+`UNKNOWN` with a screenshot, and the fix was these constants.)
+
+The IdP's **Conditional Access refusal** is not matched by its wording either. Microsoft
+Entra renders its error pages from an inline `window.$Config` object whose `iErrorCode`
+is the page's AADSTS code as a number — the same in every language (checked on a live
+Entra error page rendered in de‑DE and en‑US). `_device_compliance_refused` reads it
+(`_ENTRA_ERROR_CODE_JS`) and reports `BLOCKED` only for the codes that mean Conditional
+Access refused the **device** (`DEVICE_COMPLIANCE_ERROR_CODES`):
+
+| AADSTS | Meaning (Microsoft's error‑code reference) |
+| -- | -- |
+| `53000` | DeviceNotCompliant — the policy requires a compliant device |
+| `53001` | DeviceNotDomainJoined — the policy requires a domain‑joined device |
+
+Any other Entra error (e.g. `53003`, a policy block that is not about the device) stays
+a generic failure, because the SSO‑extension / PRT advice of `DeviceComplianceError`
+would not apply to it. The refusal page itself cannot be produced on demand, so the
+codes are grounded in Microsoft's documentation and the `$Config` shape in a live
+Entra error page; a refusal that rendered differently would still fail, just as a
+generic error instead of exit code `13`.
+
+---
+
+## 5. External dependencies
+
+- **`boto3` / `botocore`** (declared in `pyproject.toml`, run via `uv`) — all OIDC calls
+  (`register-client`, `start-device-authorization`, `create-token`) go through a `boto3`
+  `sso-oidc` client. The client is built with `Config(signature_version=UNSIGNED)`
+  because these OIDC bootstrap calls are **unauthenticated** (no SigV4, no AWS
+  credentials), so credential resolution is skipped entirely. See `_oidc_client()`.
+- **Playwright** (declared in `pyproject.toml`, run via `uv`), using the **system
+  Chrome** (`channel="chrome"`) — no bundled browser download needed.
+- **AWS SSO‑OIDC endpoints**: `sso-oidc` API + the browser `https://oidc.<region>.amazonaws.com/authorize`.
+
+Run with `uv` so the venv/deps resolve automatically:
+
+```console
+uv run kirov-session-manager renew                     # hands-off refresh (headless) -- the normal entry point
+uv run kirov-session-manager renew --headed            # watch the browser
+uv run kirov-session-manager renew --check-expiry 30   # browser renewal only if <30 min REFRESH-token life remains
+uv run kirov-session-manager renew --schedule 15 --check-expiry 60   # daemon: poll every 15 min (< the 60-min window; see 8)
+uv run kirov-session-manager setup                     # ONLY when renew says a human is needed (it bootstraps itself otherwise)
+uv run kirov-session-manager setup --manual            # force the window: different account, or a policy the PRT can't satisfy
+uv run kirov-session-manager setup --reset             # wipe the dedicated profile first, set up from scratch
+uv run kirov-session-manager status                    # show current session/token status (read-only)
+uv run kirov-session-manager -v renew                  # DEBUG logging (works before or after the subcommand)
+uv run kirov-session-manager --db D:\alt.sqlite3 status  # global override precedes the subcommand (see 5.1)
+```
+
+`setup` is **not a prerequisite for `renew`**, and the split is deliberate rather than
+historical. `renew` bootstraps its own session — `_preflight_profile` →
+`_ensure_logged_in` probes the profile and, on `LOGIN_REQUIRED`, attempts the silent
+PRT‑backed login — so on a managed device it never needs `setup` at all. What it
+cannot do is anything requiring a **person** or **destroying state**, because it runs
+unattended and headless: an IdP that insists on interactive sign‑in, choosing a
+different account (`--manual`), or wiping a corrupted profile (`--reset`). Those three
+are exactly what `setup` exists for, and they are also what `ProfileNotReadyError`
+(exit `8`) points at. Folding them into `renew` would mean an unattended daemon
+opening a window and waiting for a human, which is the one thing it must never do.
+
+### 5.1 Configuration (env vars + CLI overrides)
+
+Precedence is **CLI arg > `KIRO_*` env var > built‑in default**. `Config.from_env`
+builds the defaults + env layer at import; `session.main()` then applies the CLI
+layer via `_apply_cli_overrides` (only flags actually given win — an omitted flag
+never clobbers the env value). Every env var has a matching flag.
+
+The flags fall into two scopes. **Global** flags identify the system the tool
+operates on — data locations plus the SSO instance — and are honoured by every
+subcommand, so they **precede the subcommand**: `kirov-session-manager --db PATH renew`.
+The remaining two only affect a renewal (nothing else reads them), so they are
+**`renew`‑scoped**, alongside `--headed` / `--check-expiry` / `--schedule`:
+`kirov-session-manager renew --profile-arn ARN`.
+
+| Env var | CLI flag (scope) | Meaning | Default |
+| -- | -- | -- | -- |
+| `KIRO_DB` | `--db` (global) | Path to the auth SQLite store | `%LOCALAPPDATA%\Kiro-Cli\data.sqlite3` |
+| `KIRO_STATE` | `--state` (global) | Sidecar file tracking the refresh token's expiry (fingerprint + mint time + TTL) | `%LOCALAPPDATA%\kirov-session-manager\refresh-state.json` |
+| `KIRO_REFRESH_PROFILE` | `--refresh-profile` (global) | Dedicated Chrome profile dir | `%LOCALAPPDATA%\kirov-session-manager\chrome-profile` |
+| `KIRO_REGION` | `--region` (global) | Region (self‑heal fallback) | *(required when absent from the store)* |
+| `KIRO_START_URL` | `--start-url` (global) | IdC start URL (self‑heal fallback) | *(required when absent from the store)* |
+| `KIRO_SCOPES` | `--scopes` (global) | Comma/space‑separated scopes (self‑heal fallback) | `codewhisperer:completions,codewhisperer:analysis,codewhisperer:conversations` |
+| `KIRO_REFRESH_TTL_HOURS` | `--refresh-ttl-hours` (renew) | The org's IdC session duration — the refresh token's lifetime from mint | `8` |
+| `KIRO_PROFILE_ARN` | `--profile-arn` (renew) | Pin a specific Q Developer profile ARN (only consulted when kiro-cli has none stored and the account exposes several); empty → the sole profile, or the first with a warning | *(empty)* |
+
+The store's own values are always preferred for region/start-url/scopes; those
+three settings (env or flag) matter only when the store was wiped (post‑logout).
+
+---
+
+## 6. Control flow
+
+`main()` parses args, configures logging, and dispatches on the subcommand
+(`COMMANDS[args.command]`), converting any raised `ApplicationError` into a logged
+message + exit code. It is also the **single** place `KeyboardInterrupt` is handled
+(exit `130`); nested code never swallows Ctrl+C — cleanup happens via `finally`/context
+managers on the way up.
+
+- **`setup`** → `do_setup()` — tries the silent, PRT‑backed login first and returns
+  without opening anything when it works, which is the normal outcome on a managed
+  machine. Only an IdP that insists on a person falls back to the **headed** browser
+  (and `--manual` goes straight there); `--reset` wipes the profile first. The start
+  URL falls back to the env default when the auth store doesn't exist yet (a machine
+  that never ran `kiro-cli login`).
+- **`status`** → read the store (never written) and print login state, client,
+  access-token expiry (+ minutes left), refresh-token SHA/length, scopes, whether the
+  dedicated profile exists **and whether its SSO session is still live**
+  (`_sso_session_line` → `probe_profile_session`, a few seconds of headless Chrome;
+  `--no-probe` skips it). The directory check alone only proves a profile exists — it
+  reports "present" for a profile whose cookies died hours ago, which is precisely the
+  state that makes every renewal fail, so `status` has to answer the liveness question
+  too. The probe never fails the command: an unlaunchable profile is *reported*.
+- **`renew`** → `run_once()` once, or (with `--schedule M`) loop it every `M` minutes.
+  The loop consults the error's `retryable` flag:
+  - **Retryable** (transient — DB lock, browser hiccup, approval timeout, throttling):
+    retry after `Config.retry_delay_seconds` — a near-expiry token can't wait a whole interval —
+    for up to `Config.max_quick_retries` attempts, then **exit with the error's `code`** rather
+    than hot-looping (each retry can launch a browser) or masking a persistent problem.
+  - **Human-recoverable** (`ProfileNotReadyError` — the silent login could not get a
+    session, so the profile needs `setup`; or `DeviceComplianceError` — the device
+    cannot vouch for itself): the tool cannot fix it, but the human can **without
+    stopping the daemon**, so the loop
+    re-states the remedy and **keeps polling at the normal interval**; the next cycle
+    succeeds by itself once `setup` has been run in another terminal. Exiting here would
+    throw away a scheduler that was about to heal. These cycles are cheap — the
+    preflight fails them before a device code is spent.
+  - **Non-retryable** (needs a config change — e.g. `NoRefreshTokenError`):
+    **exit with the error's `code` immediately**; retrying cannot succeed.
+  - **Anything else is a bug**: expected failure modes are all wrapped as
+    `ApplicationError` (escaped Playwright errors are boundary-wrapped into a retryable
+    `TokenError` in `approve_in_dedicated`/`pkce_login`), so an unexpected exception
+    propagates — traceback, non-zero exit.
+
+  Each `run_once` cycle (`_renew_cycle`):
+  1. Read `token` / `reg` rows (either may be absent) and derive `region` / `start_url` /
+     `scopes` (store → env defaults).
+  2. If `--check-expiry N`: consult the sidecar state for the **refresh token's**
+     tracked expiry; skip (return 0) unless it is within N min. Unknown expiry
+     (cold start, or the stored token's fingerprint doesn't match a mint of ours)
+     → renew immediately to establish tracking. (The access token is deliberately
+     NOT the clock — a running Kiro keeps it fresh itself.)
+  3. **Preflight** the dedicated profile (`_preflight_profile` → `probe_profile_session`):
+     an expired SSO session is the one precondition no retry can fix, and checking it
+     here — *after* the gate, so a skipped cycle stays free, and *before*
+     `start_device_auth` — fails in seconds without stranding an orphaned device code at
+     Identity Center. An inconclusive probe does not block the renewal; the consent
+     walker has its own grounded detection.
+  4. Branch:
+     - **Registration present** → `start_device_auth` → approve (`approve_in_dedicated`)
+       → `poll_token`.
+     - **Registration missing** → `pkce_login` → persist the new registration row.
+  5. Build the new token row; `INSERT OR REPLACE` it (upsert so a missing row is recreated).
+  6. **Verify**: re-read and assert the refresh token changed and the access expiry is in
+     the future; else raise `VerificationError`. The DB connection is always closed by
+     the `open_store()` context manager, however the cycle exits.
+
+---
+
+## 7. Safety & correctness properties
+
+- **Secrets are never logged** — only SHA‑256 prefixes and lengths.
+- **Upsert semantics** (`INSERT OR REPLACE`) recreate missing rows rather than silently
+  no‑op'ing.
+- **Post‑write verification** guards against partial/incorrect writes.
+- **Fresh‑authorization requirement** is explicit: because the refresh grant doesn't
+  rotate, every run performs a full authorization.
+- **DB‑lock awareness**: run with the Kiro CLI closed; SQLite writes fail cleanly with
+  guidance if the DB is locked.
+- **Expired‑session detection**: with no valid SSO session (expired or cookies wiped),
+  the sign‑in page is detected via a **visible** form input (never the sign‑in URL, which
+  also appears on transient re‑auth redirects) and maps to `ProfileNotReadyError`
+  (exit 8, "re-run setup") within seconds. `renew` asks this question **up front**
+  (§6 step 3) so the failure costs no device‑authorization request, and `status` asks it
+  on demand, so a dead profile is visible before the next renewal is due rather than
+  after it fails. Even when the page
+  goes unrecognized, an unconfirmed approval caps polling at
+  `Config.unconfirmed_poll_cap_seconds` and the timeout maps to the same non‑retryable error —
+  never a long retryable `TokenError` loop. In the PKCE flow, "no consent button ever
+  found and no code arrived" maps the same way.
+- **Profile‑lock awareness**: the dedicated profile and the Playwright MCP (if bound to
+  it) can't both drive the profile at once — a `TargetClosedError` is reported clearly.
+
+### Exit codes & retryability (exception classes)
+
+Failures raise an `ApplicationError` subclass whose `code` class attribute is the
+process exit code and whose `retryable` class attribute drives the scheduler (quick
+retries for transient conditions). A third attribute, `human_recoverable`, separates
+"give up" from "wait": the tool cannot fix the condition, but a human can while the
+scheduler keeps running, so the loop polls on instead of exiting. Mixed-cause sites
+override `retryable` per instance (marked *per-cause* below):
+
+| Code | Exception | Retryable | Meaning |
+| -- | -- | -- | -- |
+| `0` | — | — | success |
+| `1` | `StoreError` | per-cause | auth store missing (no) / read-locked (yes) |
+| `2` | `DeviceAuthError` | per-cause | `start-device-authorization` failed — network/throttling (yes) vs API rejection (no) |
+| `3` | `DbWriteError` | yes | sqlite write failed (Kiro briefly holds the lock) |
+| `4` | `VerificationError` | yes | post-write verification failed (possible concurrent write) |
+| `5` | `TokenError` | yes | `create-token` / approval / browser failed or timed out — a fresh cycle restarts the flow |
+| `6` | `NoRefreshTokenError` | no | token response had no refresh token (scope/policy) |
+| `8` | `ProfileNotReadyError` | no† | dedicated profile not set up / SSO expired — needs `setup` |
+| `9` | `ChromeLaunchError` | yes | dedicated Chrome failed to launch (profile busy, e.g. the Playwright MCP) |
+| `10` | `SetupTimeoutError` | no | interactive setup timed out |
+| `11` | `RegisterClientError` | per-cause | `register-client` failed — network/throttling (yes) vs API rejection (no) |
+| `12` | `ProfileWipeError` | no | `setup --reset` could not wipe the profile (close the browser using it) |
+| `13` | `DeviceComplianceError` | no† | the IdP refused the browser as non‑compliant — the SSO extension or the device PRT, **not** `setup` |
+| `14` | `BrowserClosedError` | yes | the dedicated window disappeared mid‑flow (a human closed it) — nothing was changed, just re‑run |
+| `130` | — (`KeyboardInterrupt`) | — | interrupted by the user (Ctrl+C), handled only in `main()` |
+
+† `ProfileNotReadyError` and `DeviceComplianceError` are not retryable *by the tool*,
+but both are `human_recoverable`:
+a one-shot `renew` exits 8, while `--schedule` keeps polling and picks up on its own
+once `setup` has been run.
+
+---
+
+## 8. Keeping a session alive (operational model)
+
+1. **Schedule** `kirov-session-manager` so it runs comfortably **before** the current
+   refresh token's max lifetime. Two ways:
+   - **Built-in daemon:** `--schedule MINUTES` keeps the process running and performs a
+     renewal cycle every `MINUTES` (one cycle immediately, then loops; Ctrl+C to stop).
+     Before announcing the loop it probes the dedicated profile once, so "this daemon
+     cannot renew anything" is stated at second 1 rather than discovered hours later.
+     A cycle that fails with a *retryable* error retries after a few seconds
+     (`Config.retry_delay_seconds`) for up to `Config.max_quick_retries` attempts — so a near-expiry
+     token isn't left waiting a whole interval — then exits with that error's code; a
+     *non-retryable* error exits immediately. A profile that needs `setup` is neither:
+     the loop keeps polling and heals itself once `setup` has run in another terminal.
+     Pairing it with a supervisor (Task Scheduler / a service manager) gets it
+     restarted after an exit — the specific exit code tells the supervisor why.
+   - **External scheduler:** a one-shot invocation from Windows Task Scheduler / cron.
+
+   Either way, pass **`--check-expiry MINUTES`** to make frequent ticks cheap. A full
+   browser authorization only runs when the **refresh token** (the IdC session ceiling)
+   expires within `MINUTES` per the sidecar. Independently, scheduled mode directly
+   refreshes the short-lived **access token** when it cannot survive until the next
+   cycle; that uses the refresh-token grant and no browser. On a cold start, or after
+   the refresh token was minted elsewhere (`kiro-cli login`), its expiry is unknown
+   and a fresh authorization establishes tracking. Without the flag, every cycle
+   performs a full authorization.
+
+   When combining the two, keep the **`--schedule` interval shorter than
+   `--check-expiry`**. The window has width `--check-expiry`; polls spaced further
+   apart than that can straddle it — one poll finds the token just above the
+   threshold and skips, the next lands after it has already expired — so the window
+   is never observed and the session lapses. A shorter interval guarantees at least
+   one poll falls inside the window (e.g. `--schedule 15 --check-expiry 60`). The
+   extra polls are cheap: outside the refresh-token window they do no browser work,
+   and only refresh the access token when needed.
+2. Each run writes a fresh refresh token to `data.sqlite3`.
+3. **New** `kiro-cli` invocations read it at startup; a **running** session picks it up
+   at its next access‑token refresh (verified). Result: the session stays alive
+   indefinitely without manual `kiro-cli login`.
+4. The one hard boundary: the **dedicated profile's own SSO session**. When *that*
+   expires, `setup` must be run once (interactive login) — everything after is
+   hands‑off again.
+
+---
+
+## 9. Known limitations / future work
+
+- **Silent login depends on the device PRT** — off‑domain, on an unmanaged machine,
+  or with the PRT gone (`dsregcmd /status`), `setup` falls back to the manual window.
+  A Conditional Access policy demanding interactive sign‑in does the same.
+- **The refusal page is grounded indirectly** — the Conditional Access refusal is
+  recognized by Entra's AADSTS code (`53000` / `53001`), which is language‑independent,
+  but that page cannot be produced on demand: the codes come from Microsoft's error‑code
+  reference and the `$Config` shape from a live Entra error page. It only sharpens a
+  diagnostic and never gates a flow (§4.1).
+- **Windows-specific integration** — the default auth-store path, Chrome policy
+  discovery, and device-PRT flow target Windows. Other platforms need adapters.
