@@ -139,6 +139,24 @@ class StoreSession(ABC):
         :param profile: ``{'arn': ..., 'profile_name': ...}`` in the snake_case model.
         """
 
+    def write_login(
+        self,
+        registration: dict[str, Any],
+        token: dict[str, Any],
+    ) -> None:
+        """Persist a freshly minted client registration together with its token.
+
+        A new registration only makes sense paired with the token minted through it.
+        The default writes the registration and then the token (so a failure leaves the
+        previous token untouched); a backend that can do it atomically overrides this.
+
+        :param registration: The new client registration in the canonical model.
+        :param token: The token record minted with that client.
+        :raises DbWriteError: The underlying store could not be written.
+        """
+        self.write_registration(registration)
+        self.write_token(token)
+
 
 class AuthStore(ABC):
     """One place a Kiro session is stored, identified by `key` (the store name)."""
@@ -201,10 +219,21 @@ class KiroCliSession(StoreSession):
         self,
         key: str,
     ) -> dict[str, Any]:
-        row = self.con.execute('SELECT value FROM auth_kv WHERE key=?', (key,)).fetchone()
+        try:
+            row = self.con.execute('SELECT value FROM auth_kv WHERE key=?', (key,)).fetchone()
+        except sqlite3.OperationalError as e:
+            raise StoreError(f'cannot read auth_kv (is Kiro locking the db?): {e}', retryable=True) from e
+        except sqlite3.DatabaseError as e:
+            raise StoreError(f'the auth store is unreadable or corrupt: {e}') from e
         if not row or not row[0]:
             return {}
-        value: dict[str, Any] = json.loads(row[0])
+        # The messages below deliberately never include the value: it is a secret.
+        try:
+            value = json.loads(row[0])
+        except ValueError as e:
+            raise StoreError(f'the {key} row of the auth store is not valid JSON') from e
+        if not isinstance(value, dict):
+            raise StoreError(f'the {key} row of the auth store is not a JSON object')
         return value
 
     def read_token(
@@ -257,6 +286,26 @@ class KiroCliSession(StoreSession):
             self.con.commit()
         except sqlite3.OperationalError as e:
             raise DbWriteError(f'could not store the Q Developer profile: {e}') from e
+
+    def write_login(
+        self,
+        registration: dict[str, Any],
+        token: dict[str, Any],
+    ) -> None:
+        """Write the registration and the token in ONE transaction.
+
+        Both rows land or neither does, so a failure can never leave the new client
+        paired with the old token (which would log Kiro out).
+        """
+        try:
+            with self.con:  # commits on success, rolls back on any error
+                for key, value in ((REG_KEY, registration), (TOKEN_KEY, token)):
+                    self.con.execute(
+                        'INSERT OR REPLACE INTO auth_kv(key, value) VALUES(?, ?)',
+                        (key, json.dumps(value)),
+                    )
+        except sqlite3.DatabaseError as e:
+            raise DbWriteError(f'sqlite write failed (auth store locked by running Kiro?): {e}') from e
 
 
 class KiroCliStore(AuthStore):
@@ -312,6 +361,8 @@ class KiroCliStore(AuthStore):
                 rows = dict(con.execute('SELECT key, value FROM auth_kv'))
             except sqlite3.OperationalError as e:
                 raise StoreError(f'cannot read auth_kv (is Kiro locking the db?): {e}', retryable=True) from e
+            except sqlite3.DatabaseError as e:
+                raise StoreError(f'the auth store is unreadable or corrupt: {e}') from e
             yield KiroCliSession(con, rows)
         finally:
             con.close()

@@ -215,7 +215,9 @@ uv run kirov-session-manager renew --profile-arn arn:aws:codewhisperer:eu-centra
 ```
 
 OAuth scopes are not configurable: the Kiro CLI registers a fixed set, and the tool
-uses it whenever it has to register a client itself.
+uses it whenever it has to register a client itself. Malformed values are rejected up
+front rather than failing mid-run: a bad flag (a non-positive `--schedule` or TTL)
+exits `2` with a usage error, and a bad `KIRO_*` value exits `15`.
 
 **Logging and secrets.** At the default level no secret is ever logged, only
 fingerprints. `-v` is meant for debugging authentication problems and deliberately

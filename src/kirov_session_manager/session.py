@@ -93,6 +93,7 @@ import base64
 import contextlib
 import datetime
 import hashlib
+import http.client
 import http.server
 import json
 import logging
@@ -115,7 +116,7 @@ from botocore import UNSIGNED
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import BotoCoreError, ClientError
 
-from kirov_session_manager.config import Config
+from kirov_session_manager.config import Config, parse_positive_float
 from kirov_session_manager.exceptions import (
     ApplicationError,
     ApprovalTimeoutError,
@@ -166,8 +167,26 @@ Q_ENDPOINT = 'https://q.{region}.amazonaws.com/'
 Q_LIST_PROFILES_TARGET = 'AmazonCodeWhispererService.ListAvailableProfiles'
 MAX_PROFILE_PAGES = 20  # pagination safety cap for ListAvailableProfiles
 MAX_PROFILE_RESPONSE_BYTES = 1_000_000  # ListAvailableProfiles replies are tiny; refuse anything absurd
+
+
+def _load_config() -> Config:
+    """Build the process configuration, turning a malformed ``KIRO_*`` value into a
+    clean exit instead of an import-time traceback.
+
+    ``CONFIG`` is created when this module is imported, so a bad environment value
+    would otherwise surface as a raw exception from the import itself.
+
+    :return: The configuration (defaults + environment).
+    """
+    try:
+        return Config.from_env()
+    except ConfigurationError as e:
+        sys.stderr.write(f'configuration error: {e}\n')
+        raise SystemExit(e.code) from e
+
+
 #: The process-wide configuration: defaults -> KIRO_* env vars -> CLI args (main()).
-CONFIG = Config.from_env()
+CONFIG = _load_config()
 # The labels quoted below are verbatim from observed live pages (German display
 # language), so the spell checker is off for this block rather than the German being
 # added to the project dictionary. They are there to recognize a screenshot by --
@@ -369,10 +388,12 @@ def _list_available_profiles(
 
     :param access_token: The bearer access token.
     :param region: AWS region hosting the Q Developer endpoint (the session region).
-    :return: The available profiles, each with ``arn`` / ``profileName``.
+    :return: The available profiles, each with ``arn`` / ``profileName``. Entries that
+        are not objects with a string ``arn`` are dropped.
     :raises ConfigurationError: `region` is not a valid region name (it is placed in
         the URL the bearer token is sent to).
     :raises ValueError: The reply is not valid JSON or is implausibly large.
+    :raises TypeError: The reply is JSON but not an object.
     """
     url = Q_ENDPOINT.format(region=validate_region(region))
     profiles: list[dict[str, str]] = []
@@ -393,8 +414,10 @@ def _list_available_profiles(
             body = resp.read(MAX_PROFILE_RESPONSE_BYTES + 1)
         if len(body) > MAX_PROFILE_RESPONSE_BYTES:
             raise ValueError('ListAvailableProfiles reply is implausibly large')
-        data: dict[str, Any] = json.loads(body)
-        profiles.extend(data.get('profiles', []))
+        data = json.loads(body)
+        if not isinstance(data, dict):
+            raise TypeError('ListAvailableProfiles reply is not a JSON object')
+        profiles.extend(p for p in data.get('profiles') or [] if isinstance(p, dict) and isinstance(p.get('arn'), str))
         next_token = data.get('nextToken')
         if not next_token:
             break
@@ -461,7 +484,15 @@ def _ensure_profile(
         return  # kiro-cli / the user already selected one -- leave it
     try:
         profiles = _list_available_profiles(access_token, region)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, ConfigurationError) as e:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        ValueError,
+        TypeError,
+        http.client.HTTPException,
+        ConfigurationError,
+    ) as e:
         log.warning(
             'could not list Q Developer profiles (%s); kiro-cli chat may fail with '
             "'profileArn is required' -- run `kiro-cli login` if so.",
@@ -631,8 +662,11 @@ def _sso_extension_state(
     except (PWError, json.JSONDecodeError, TypeError) as e:
         log.debug('could not read %s (%s); extension state unknown', EXT_INTERNALS_URL, e)
         return 'UNKNOWN'
+    if not isinstance(entries, list):
+        log.debug('%s did not render a list; extension state unknown', EXT_INTERNALS_URL)
+        return 'UNKNOWN'
     for entry in entries:
-        if entry.get('id') != SSO_EXTENSION_ID:
+        if not isinstance(entry, dict) or entry.get('id') != SSO_EXTENSION_ID:
             continue
         reasons = entry.get('disable_reasons') or []
         if entry.get('registry_status') == 'ENABLED' and not reasons:
@@ -678,7 +712,7 @@ def _await_sso_extension(
         # Unmanaged machine: the extension will never appear, so do not pay the wait.
         log.debug('the Microsoft SSO extension is neither present nor force-installed by policy')
         return 'ABSENT'
-    deadline = time.time() + CONFIG.sso_extension_timeout_seconds
+    deadline = time.monotonic() + CONFIG.sso_extension_timeout_seconds
     announced = False
     while True:
         state = _sso_extension_state(page)
@@ -695,7 +729,7 @@ def _await_sso_extension(
                 'compliant; the profile has to be wiped to recover.'
             )
             return state
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             # cspell:disable
             log.warning(
                 'The Microsoft SSO extension did not become usable within %ss (state: %s). The '
@@ -860,8 +894,8 @@ def _silent_login_attempt(
             # into a sign-in form.
             ext = _await_sso_extension(page)
             page.goto(start_url, wait_until='domcontentloaded')
-            deadline = time.time() + CONFIG.silent_login_timeout_seconds
-            while time.time() < deadline:
+            deadline = time.monotonic() + CONFIG.silent_login_timeout_seconds
+            while time.monotonic() < deadline:
                 verdict = _login_verdict(page)
                 if verdict is not None:
                     return verdict, ext
@@ -1032,8 +1066,8 @@ def do_setup(
         )
         # Pump the loop until the user closes the window (wait_for_timeout raises
         # once the context is gone), with an overall safety cap.
-        deadline = time.time() + CONFIG.setup_timeout_seconds
-        while time.time() < deadline:
+        deadline = time.monotonic() + CONFIG.setup_timeout_seconds
+        while time.monotonic() < deadline:
             try:
                 page.wait_for_timeout(CONFIG.poll_tick_ms)
             except PWError:
@@ -1282,8 +1316,8 @@ def probe_profile_session(
             page.goto(start_url, wait_until='domcontentloaded')
             # Poll rather than snapshot once: a slow IdP hand-off must not read as a
             # live session merely because nothing has painted yet.
-            deadline = time.time() + CONFIG.session_probe_timeout_seconds
-            while time.time() < deadline:
+            deadline = time.monotonic() + CONFIG.session_probe_timeout_seconds
+            while time.monotonic() < deadline:
                 verdict = _login_verdict(page)
                 if verdict is not None:
                     return verdict
@@ -1377,10 +1411,10 @@ def approve_in_dedicated(
             # second line of defense: `CONFIRM_USER_CODE_SELECTOR` already confines the
             # generic primary-button id to the device-code view, and a visible form
             # settles "is this a sign-in?" whatever else the page shows.
-            deadline = time.time() + CONFIG.consent_wait_timeout_seconds
-            while time.time() < deadline:
+            deadline = time.monotonic() + CONFIG.consent_wait_timeout_seconds
+            while time.monotonic() < deadline:
                 if _consent_succeeded(page):
-                    log.info('approval confirmed (success page 0).')
+                    log.info('approval confirmed (before any click).')
                     return 'APPROVED'
                 if _sign_in_form_visible(page):
                     log.warning('dedicated profile is NOT logged in (saw a sign-in form).')
@@ -1567,8 +1601,8 @@ def pkce_login(  # noqa: PLR0915 -- one linear OAuth flow; splitting hurts trace
                 # see this device as compliant -- settle readiness before navigating.
                 _await_sso_extension(page)
                 page.goto(authorize_url, wait_until='domcontentloaded')
-                deadline = time.time() + CONFIG.pkce_auth_timeout_seconds
-                while time.time() < deadline and not captured.get('code') and not captured.get('error'):
+                deadline = time.monotonic() + CONFIG.pkce_auth_timeout_seconds
+                while time.monotonic() < deadline and not captured.get('code') and not captured.get('error'):
                     # A visible sign-in form only paints on a genuine logout, never during
                     # the transient redirects of an SSO re-auth -- so it is conclusive.
                     if _sign_in_form_visible(page):
@@ -1724,11 +1758,11 @@ def poll_token(
     :return: The create-token response (accessToken / refreshToken / expiresIn).
     """
     client = _oidc_client(region)
-    start = time.time()
+    start = time.monotonic()
     deadline = start + expires_in
     wait = max(CONFIG.min_device_poll_seconds, interval)  # don't hammer the API; AWS often reports interval=1
-    last_note = 0.0
-    while time.time() < deadline:
+    last_note = float('-inf')
+    while time.monotonic() < deadline:
         time.sleep(wait)
         try:
             return client.create_token(
@@ -1738,13 +1772,13 @@ def poll_token(
                 deviceCode=device_code,
             )
         except client.exceptions.AuthorizationPendingException:
-            if time.time() - last_note >= CONFIG.progress_note_seconds:
+            if time.monotonic() - last_note >= CONFIG.progress_note_seconds:
                 log.info(
                     'still waiting for approval... %ds elapsed, ~%ds left',
-                    int(time.time() - start),
-                    int(deadline - time.time()),
+                    int(time.monotonic() - start),
+                    int(deadline - time.monotonic()),
                 )
-                last_note = time.time()
+                last_note = time.monotonic()
         except client.exceptions.SlowDownException:
             wait += CONFIG.slowdown_backoff_seconds
             log.debug('slow_down: backing off to %ds', wait)
@@ -1825,7 +1859,11 @@ def _store_access_refresh(
     token['expires_at'] = (now + datetime.timedelta(seconds=ttl)).isoformat(timespec='seconds')
     store.write_token(token)
     stored = store.read_token()
-    if stored.get('access_token') != access or parse_expiry(stored['expires_at']) <= now:
+    if (
+        stored.get('access_token') != access
+        or not stored.get('expires_at')
+        or parse_expiry(stored['expires_at']) <= now
+    ):
         raise VerificationError('access-token refresh verification failed')
     if rotated:
         assert refresh is not None  # narrowed by `rotated`
@@ -1836,6 +1874,57 @@ def _store_access_refresh(
         stored['expires_at'],
         int((parse_expiry(stored['expires_at']) - now).total_seconds()),
     )
+
+
+def _positive_int(
+    raw: str,
+) -> int:
+    """argparse type: an integer > 0 (a zero/negative interval would crash or never run).
+
+    :param raw: The raw argument.
+    :return: The parsed integer.
+    :raises argparse.ArgumentTypeError: Not an integer, or not > 0.
+    """
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'{raw!r} is not an integer') from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f'{raw!r} must be greater than 0')
+    return value
+
+
+def _non_negative_int(
+    raw: str,
+) -> int:
+    """argparse type: an integer >= 0.
+
+    :param raw: The raw argument.
+    :return: The parsed integer.
+    :raises argparse.ArgumentTypeError: Not an integer, or negative.
+    """
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'{raw!r} is not an integer') from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f'{raw!r} must not be negative')
+    return value
+
+
+def _positive_hours(
+    raw: str,
+) -> float:
+    """argparse type: a finite number of hours > 0.
+
+    :param raw: The raw argument.
+    :return: The parsed value.
+    :raises argparse.ArgumentTypeError: Not a finite number > 0.
+    """
+    try:
+        return parse_positive_float(raw, 'value')
+    except ConfigurationError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def parse_args(
@@ -1930,7 +2019,7 @@ def parse_args(
     )
     sp_renew.add_argument(
         '--check-expiry',
-        type=int,
+        type=_non_negative_int,
         metavar='MINUTES',
         default=None,
         help=(
@@ -1943,7 +2032,7 @@ def parse_args(
     )
     sp_renew.add_argument(
         '--schedule',
-        type=int,
+        type=_positive_int,
         metavar='MINUTES',
         default=None,
         help=(
@@ -1957,7 +2046,7 @@ def parse_args(
     # them), so they are renew-scoped rather than global. CLI wins over env.
     sp_renew.add_argument(
         '--refresh-ttl-hours',
-        type=float,
+        type=_positive_hours,
         metavar='HOURS',
         default=None,
         help=(
@@ -2008,7 +2097,85 @@ def run_once(
         return _renew_cycle(args, store)
 
 
-def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hurts traceability
+def _check_expiry_gate(
+    args: argparse.Namespace,
+    store: StoreSession,
+    token: dict[str, Any],
+    reg: dict[str, Any],
+    region: str,
+) -> bool:
+    """The ``--check-expiry`` gate: decide whether the browser authorization can be avoided.
+
+    Looks at both token clocks. A healthy refresh token plus an access token that
+    survives to the next cycle skips the cycle outright; a healthy refresh token with a
+    soon-to-expire access token is refreshed without the browser. Everything else
+    (refresh token near its ceiling, untracked, or the refresh grant rejected) falls
+    through to a full authorization.
+
+    :param args: Parsed CLI namespace (``check_expiry``, ``schedule``).
+    :param store: The open store session to write a refreshed access token through.
+    :param token: The stored token record.
+    :param reg: The stored client registration record.
+    :param region: The SSO-OIDC region.
+    :return: ``True`` if the cycle is complete (skipped or access-token-refreshed);
+        ``False`` if a full authorization must run.
+    """
+    old_refresh = token.get('refresh_token', '')
+    now = datetime.datetime.now(datetime.UTC)
+    expiry = _tracked_refresh_expiry(old_refresh)
+    if expiry is None:
+        # Three states collapse into "untracked", and they are not equally benign:
+        # an EMPTY token means the store holds no session at all, so this run is a
+        # first login rather than a renewal -- worth saying out loud, because that
+        # is the case most likely to need a live SSO session in the profile.
+        reason = (
+            'no refresh token in the auth store (Kiro is logged out)'
+            if not old_refresh
+            else 'refresh-token expiry unknown (cold start, or the token was minted outside this tool)'
+        )
+        log.info('%s; minting a fresh refresh token now to establish tracking.', reason)
+        return False
+    refresh_remaining = (expiry - now).total_seconds() / 60
+    if refresh_remaining <= args.check_expiry:
+        log.info(
+            'refresh token expires in ~%d min (<= %d-min threshold); renewing.',
+            int(refresh_remaining),
+            args.check_expiry,
+        )
+        return False
+    access_due, access_remaining = _access_refresh_due(token, args.schedule, now)
+    if not access_due:
+        log.info(
+            'refresh token still valid for ~%d min (> %d-min threshold); '
+            'access token valid for ~%d min; skipping renewal.',
+            int(refresh_remaining),
+            args.check_expiry,
+            (access_remaining or 0) // 60,
+        )
+        return True
+    if not (old_refresh and reg.get('client_id') and reg.get('client_secret')):
+        log.info(
+            'refresh token still valid for ~%d min, but the access token cannot be refreshed '
+            'without the browser (no client registration or refresh token); renewing.',
+            int(refresh_remaining),
+        )
+        return False
+    access_note = 'missing or unreadable' if access_remaining is None else f'expires in ~{access_remaining // 60} min'
+    log.info(
+        'refresh token still valid for ~%d min, but the access token %s; refreshing it without browser authorization.',
+        int(refresh_remaining),
+        access_note,
+    )
+    refreshed = refresh_access_token(region, reg['client_id'], reg['client_secret'], old_refresh)
+    if refreshed is None:
+        log.info('the refresh token could not be used; running the full browser authorization.')
+        return False
+    _store_access_refresh(store, token, refreshed, region, now)
+    log.info('SUCCESS')
+    return True
+
+
+def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts traceability
     args: argparse.Namespace,
     store: StoreSession,
 ) -> int:
@@ -2042,63 +2209,8 @@ def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hur
     scopes = list(token.get('scopes') or reg.get('scopes') or store.default_scopes)
     old_refresh = token.get('refresh_token', '')
 
-    if args.check_expiry is not None:
-        now = datetime.datetime.now(datetime.UTC)
-        expiry = _tracked_refresh_expiry(old_refresh)
-        if expiry is None:
-            # Three states collapse into "untracked", and they are not equally benign:
-            # an EMPTY token means the store holds no session at all, so this run is a
-            # first login rather than a renewal -- worth saying out loud, because that
-            # is the case most likely to need a live SSO session in the profile.
-            reason = (
-                'no refresh token in the auth store (Kiro is logged out)'
-                if not old_refresh
-                else 'refresh-token expiry unknown (cold start, or the token was minted outside this tool)'
-            )
-            log.info('%s; minting a fresh refresh token now to establish tracking.', reason)
-        else:
-            refresh_remaining = (expiry - now).total_seconds() / 60
-            access_due, access_remaining = _access_refresh_due(token, args.schedule, now)
-            if refresh_remaining > args.check_expiry and not access_due:
-                log.info(
-                    'refresh token still valid for ~%d min (> %d-min threshold); '
-                    'access token valid for ~%d min; skipping renewal.',
-                    int(refresh_remaining),
-                    args.check_expiry,
-                    (access_remaining or 0) // 60,
-                )
-                return 0
-            if (
-                refresh_remaining > args.check_expiry
-                and access_due
-                and old_refresh
-                and reg.get('client_id')
-                and reg.get('client_secret')
-            ):
-                access_note = (
-                    'missing or unreadable' if access_remaining is None else f'expires in ~{access_remaining // 60} min'
-                )
-                log.info(
-                    'refresh token still valid for ~%d min, but the access token %s; '
-                    'refreshing it without browser authorization.',
-                    int(refresh_remaining),
-                    access_note,
-                )
-                refreshed = refresh_access_token(
-                    region,
-                    reg.get('client_id', ''),
-                    reg.get('client_secret', ''),
-                    old_refresh,
-                )
-                if refreshed is not None:
-                    _store_access_refresh(store, token, refreshed, region, now)
-                    log.info('SUCCESS')
-                    return 0
-            log.info(
-                'refresh token expires in ~%d min (<= %d-min threshold); renewing.',
-                int(refresh_remaining),
-                args.check_expiry,
-            )
+    if args.check_expiry is not None and _check_expiry_gate(args, store, token, reg, region):
+        return 0
 
     log.info('OLD refresh_token sha256[:12]=%s len=%d', sha12(old_refresh), len(old_refresh))
 
@@ -2106,6 +2218,7 @@ def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hur
     # it is the only precondition here that no amount of retrying can fix.
     _preflight_profile(start_url, headless=not args.headed)
 
+    new_reg: dict[str, Any] | None = None  # set only when a PKCE login registered a new client
     if reg.get('client_id') and reg.get('client_secret'):
         # Registration present: reuse Kiro's own client via the device flow.
         client_id, client_secret = reg['client_id'], reg['client_secret']
@@ -2165,7 +2278,6 @@ def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hur
             not args.headed,
         )
         new_reg, resp = pkce_login(region, start_url, scopes, headless=not args.headed)
-        store.write_registration(new_reg)
         log.info('registered a new Kiro-compatible client (secret expires %s)', new_reg['client_secret_expires_at'])
 
     new_access = resp['accessToken']
@@ -2188,7 +2300,12 @@ def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hur
     token['start_url'] = start_url
     token.setdefault('oauth_flow', 'Pkce')
 
-    store.write_token(token)
+    if new_reg is not None:
+        # A new client is only meaningful together with the token minted through it, so
+        # both are written as one unit (atomically where the store can).
+        store.write_login(new_reg, token)
+    else:
+        store.write_token(token)
 
     stored = store.read_token()
     stored_exp = parse_expiry(stored['expires_at'])

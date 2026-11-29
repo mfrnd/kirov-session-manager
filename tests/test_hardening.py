@@ -1,5 +1,5 @@
-"""Security hardening: owner-only atomic writes, input validation, the guarded profile
-wipe and the loopback callback."""
+"""Security / correctness hardening: owner-only atomic writes, input validation, the
+guarded profile wipe, the loopback callback, store-failure handling."""
 
 import argparse
 import http.client
@@ -22,7 +22,9 @@ from kirov_session_manager.config import Config
 from kirov_session_manager.exceptions import (
     ApplicationError,
     ConfigurationError,
+    DbWriteError,
     ProfileWipeError,
+    StoreError,
     TokenError,
 )
 
@@ -95,6 +97,12 @@ def test_require_https_accepts() -> None:
 # --- config / CLI validation --------------------------------------------------------
 
 
+@pytest.mark.parametrize('value', ['abc', '0', '-1', 'nan', 'inf', ''])
+def test_env_ttl_must_be_a_positive_finite_number(value: str) -> None:
+    with pytest.raises(ConfigurationError):
+        Config.from_env(env={'KIRO_REFRESH_TTL_HOURS': value})
+
+
 @pytest.mark.parametrize(
     ('store_scopes', 'expected'),
     [
@@ -124,6 +132,40 @@ def test_from_scratch_login_uses_the_apps_fixed_scopes(
         session._renew_cycle(args, sess)
         assert sess.read_token()['scopes'] == expected
     assert seen == [expected]
+
+
+def test_load_config_exits_cleanly_on_a_bad_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv('KIRO_REFRESH_TTL_HOURS', 'soon')
+    with pytest.raises(SystemExit) as exc:
+        session._load_config()
+    assert exc.value.code == ConfigurationError.code
+    assert 'KIRO_REFRESH_TTL_HOURS' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    'argv',
+    [
+        ['renew', '--schedule', '0'],
+        ['renew', '--schedule', '-5'],
+        ['renew', '--schedule', 'soon'],
+        ['renew', '--check-expiry', '-1'],
+        ['renew', '--refresh-ttl-hours', '0'],
+        ['renew', '--refresh-ttl-hours', 'nan'],
+    ],
+)
+def test_parse_args_rejects_bad_numbers(argv: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        session.parse_args(argv)
+
+
+def test_parse_args_accepts_zero_check_expiry() -> None:
+    assert session.parse_args(['renew', '--check-expiry', '0']).check_expiry == 0
+
+
+# --- guarded profile wipe -----------------------------------------------------------
 
 
 def test_wipe_refuses_a_directory_that_is_not_a_chrome_profile(
@@ -231,9 +273,114 @@ def test_list_profiles_refuses_an_invalid_region_before_any_request(monkeypatch:
         session._list_available_profiles('tok', 'evil.com/#')
 
 
+def test_list_profiles_drops_malformed_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    good = {'arn': 'arn:ok', 'profileName': 'ok'}
+
+    class Resp:
+        def __enter__(self) -> 'Resp':
+            return self
+
+        def __exit__(self, *_e: object) -> None:
+            return None
+
+        def read(self, _n: int = -1) -> bytes:
+            return json.dumps({'profiles': [good, 'junk', {'no': 'arn'}, {'arn': 5}]}).encode()
+
+    monkeypatch.setattr(session._NO_REDIRECT_OPENER, 'open', lambda *_a, **_k: Resp())
+    assert session._list_available_profiles('tok', 'eu-central-1') == [good]
+
+
+def test_list_profiles_rejects_non_object_and_oversized_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {'body': b'[]'}
+
+    class Resp:
+        def __enter__(self) -> 'Resp':
+            return self
+
+        def __exit__(self, *_e: object) -> None:
+            return None
+
+        def read(self, n: int = -1) -> bytes:
+            return payload['body'][:n] if n >= 0 else payload['body']
+
+    monkeypatch.setattr(session._NO_REDIRECT_OPENER, 'open', lambda *_a, **_k: Resp())
+    with pytest.raises(TypeError):
+        session._list_available_profiles('tok', 'eu-central-1')
+    payload['body'] = b' ' * (session.MAX_PROFILE_RESPONSE_BYTES + 5)
+    with pytest.raises(ValueError, match='implausibly large'):
+        session._list_available_profiles('tok', 'eu-central-1')
+
+
 def test_redirects_are_never_followed() -> None:
     handler: Any = session._NoRedirect()
     assert handler.redirect_request() is None
+
+
+@pytest.mark.parametrize(
+    'failure',
+    [http.client.IncompleteRead(b''), TypeError('not an object'), ConfigurationError('bad region')],
+)
+def test_ensure_profile_survives_every_kind_of_failure(
+    kiro_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+) -> None:
+    write_store(kiro_env.db, dict(SAMPLE_TOKEN), dict(SAMPLE_REG), profile=None)
+
+    def boom(*_a: object) -> list[dict[str, str]]:
+        raise failure
+
+    monkeypatch.setattr(session, '_list_available_profiles', boom)
+    with stores.KiroCliStore(session.CONFIG).open() as sess:
+        session._ensure_profile('tok', 'eu-central-1', sess)  # must not raise
+        assert sess.read_profile() is None
+
+
+# --- stores -------------------------------------------------------------------------
+
+
+def test_corrupt_or_non_object_rows_are_store_errors_without_leaking_the_value(kiro_env: SimpleNamespace) -> None:
+    con = sqlite3.connect(kiro_env.db)
+    con.execute('UPDATE auth_kv SET value=? WHERE key=?', ('{not json SECRET', stores.TOKEN_KEY))
+    con.execute('UPDATE auth_kv SET value=? WHERE key=?', ('[1, 2]', stores.REG_KEY))
+    con.commit()
+    con.close()
+    with stores.KiroCliStore(Config(cli_db=kiro_env.db)).open() as sess:
+        with pytest.raises(StoreError, match='not valid JSON') as exc:
+            sess.read_token()
+        assert 'SECRET' not in str(exc.value)
+        with pytest.raises(StoreError, match='not a JSON object'):
+            sess.read_registration()
+
+
+def test_locked_read_is_a_retryable_store_error(kiro_env: SimpleNamespace) -> None:
+    with stores.KiroCliStore(Config(cli_db=kiro_env.db)).open() as sess:
+        sess.con.execute('DROP TABLE auth_kv')
+        with pytest.raises(StoreError) as exc:
+            sess.read_token()
+        assert exc.value.retryable is True
+
+
+def test_write_login_is_all_or_nothing(kiro_env: SimpleNamespace) -> None:
+    con = sqlite3.connect(kiro_env.db)
+    con.execute(
+        f"CREATE TRIGGER no_token BEFORE INSERT ON auth_kv WHEN NEW.key='{stores.TOKEN_KEY}' "
+        "BEGIN SELECT RAISE(ABORT, 'token write refused'); END"
+    )
+    con.commit()
+    con.close()
+    with stores.KiroCliStore(Config(cli_db=kiro_env.db)).open() as sess:
+        with pytest.raises(DbWriteError):
+            sess.write_login({'client_id': 'NEW', 'client_secret': 's'}, {'access_token': 'x'})
+        assert sess.read_registration()['client_id'] == SAMPLE_REG['client_id']  # old client untouched
+        assert sess.read_token()['access_token'] == SAMPLE_TOKEN['access_token']
+
+
+def test_write_login_writes_both_rows(kiro_env: SimpleNamespace) -> None:
+    with stores.KiroCliStore(Config(cli_db=kiro_env.db)).open() as sess:
+        sess.write_login({'client_id': 'NEW', 'client_secret': 's'}, {'access_token': 'x'})
+        assert sess.read_registration()['client_id'] == 'NEW'
+        assert sess.read_token()['access_token'] == 'x'  # noqa: S105
 
 
 def test_read_only_open_cannot_write(kiro_env: SimpleNamespace) -> None:
@@ -273,3 +420,34 @@ def test_device_flow_refuses_a_non_https_verification_url(
     args = argparse.Namespace(check_expiry=None, headed=False, schedule=None)
     with pytest.raises(ApplicationError, match='unusable URL'), stores.KiroCliStore(session.CONFIG).open() as sess:
         session._renew_cycle(args, sess)
+
+
+def test_pkce_renewal_writes_registration_and_token_together(
+    kiro_env: SimpleNamespace,
+    profile_live: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_store(kiro_env.db, None, None)
+    new_reg = {'client_id': 'NEW', 'client_secret': 's', 'client_secret_expires_at': '2030-01-01T00:00:00+00:00'}
+    monkeypatch.setattr(
+        session,
+        'pkce_login',
+        lambda *_a, **_k: (new_reg, {'accessToken': 'acc', 'refreshToken': 'ref', 'expiresIn': 3600}),
+    )
+    calls: list[str] = []
+    real = stores.KiroCliSession.write_login
+
+    def spy(self: stores.KiroCliSession, registration: dict[str, Any], token: dict[str, Any]) -> None:
+        calls.append('login')
+        real(self, registration, token)
+
+    monkeypatch.setattr(stores.KiroCliSession, 'write_login', spy)
+    args = argparse.Namespace(check_expiry=None, headed=False, schedule=None)
+    with stores.KiroCliStore(session.CONFIG).open() as sess:
+        session._renew_cycle(args, sess)
+        assert sess.read_registration()['client_id'] == 'NEW'
+        assert sess.read_token()['refresh_token'] == 'ref'  # noqa: S105
+    assert calls == ['login']
+
+
+# --- multi-store runs ---------------------------------------------------------------

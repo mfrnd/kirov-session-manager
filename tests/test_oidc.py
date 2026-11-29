@@ -124,7 +124,7 @@ def test_poll_token_deadline_timeout(
     fake = FakeOIDC([_Pending()] * 50)
     monkeypatch.setattr(session, '_oidc_client', lambda _r: fake)
     ticks = iter(range(1000))
-    monkeypatch.setattr(time, 'time', lambda: float(next(ticks)))
+    monkeypatch.setattr(time, 'monotonic', lambda: float(next(ticks)))
     with pytest.raises(ApprovalTimeoutError):
         session.poll_token('r', 'cid', 'cs', 'dc', interval=1, expires_in=5)
 

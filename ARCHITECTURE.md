@@ -585,11 +585,14 @@ managers on the way up.
   Each `run_once` cycle (`_renew_cycle`):
   1. Read `token` / `reg` rows (either may be absent) and derive `region` / `start_url`
      (store → env/flag) and `scopes` (store → the backend's fixed set).
-  2. If `--check-expiry N`: consult the sidecar state for the **refresh token's**
-     tracked expiry; skip (return 0) unless it is within N min. Unknown expiry
-     (cold start, or the stored token's fingerprint doesn't match a mint of ours)
-     → renew immediately to establish tracking. (The access token is deliberately
-     NOT the clock — a running Kiro keeps it fresh itself.)
+  2. If `--check-expiry N` (`_check_expiry_gate`): consult the sidecar state for the
+     **refresh token's** tracked expiry. Unknown expiry (cold start, or the stored
+     token's fingerprint doesn't match a mint of ours) → renew immediately to establish
+     tracking. A refresh token within N min → full renewal. Otherwise the **access
+     token** decides: if it outlives the next cycle (`--schedule`, plus a minute) the
+     cycle is skipped. If not, it is refreshed with the refresh‑token grant (no browser),
+     because Kiro may drop an already‑expired token row at startup. Only a rejected
+     refresh grant, or a missing client/refresh token, falls through to a full renewal.
   3. **Preflight** the dedicated profile (`_preflight_profile` → `probe_profile_session`):
      an expired SSO session is the one precondition no retry can fix, and checking it
      here — *after* the gate, so a skipped cycle stays free, and *before*
@@ -599,8 +602,10 @@ managers on the way up.
   4. Branch:
      - **Registration present** → `start_device_auth` → approve (`approve_in_dedicated`)
        → `poll_token`.
-     - **Registration missing** → `pkce_login` → persist the new registration row.
-  5. Build the new token row; `INSERT OR REPLACE` it (upsert so a missing row is recreated).
+     - **Registration missing** → `pkce_login` (new client + token).
+  5. Build the new token row and write it, together with the new registration in the
+     PKCE case (`write_login`, one transaction for the CLI). Writes are upserts, so a
+     missing row is recreated.
   6. **Verify**: re-read and assert the refresh token changed and the access expiry is in
      the future; else raise `VerificationError`. The DB connection is always closed by
      the store's `open()` context manager, however the cycle exits.
@@ -643,7 +648,9 @@ managers on the way up.
 - **Read‑only means read‑only.** `status` and start‑URL discovery open the SQLite store
   with `mode=ro`, so "never writes the auth store" is enforced by the code.
 - **Upsert semantics** (`INSERT OR REPLACE`) recreate missing rows rather than silently
-  no‑op'ing.
+  no‑op'ing. A from‑scratch (PKCE) login writes the new registration **and** its token
+  through `StoreSession.write_login`. For the CLI that is one SQLite transaction, so a
+  failure can never leave a new client paired with the old token.
 - **Post‑write verification** guards against partial/incorrect writes.
 - **Fresh‑authorization requirement** is explicit: because the refresh grant doesn't
   rotate, every run performs a full authorization.
@@ -675,7 +682,7 @@ override `retryable` per instance (marked *per-cause* below):
 | Code | Exception | Retryable | Meaning |
 | -- | -- | -- | -- |
 | `0` | — | — | success |
-| `1` | `StoreError` | per-cause | auth store missing (no) / read-locked (yes) |
+| `1` | `StoreError` | per-cause | auth store missing (no) / read-locked (yes) / corrupt row (no) |
 | `2` | `DeviceAuthError` | per-cause | `start-device-authorization` failed — network/throttling (yes) vs API rejection (no) |
 | `3` | `DbWriteError` | yes | sqlite write failed (Kiro briefly holds the lock) |
 | `4` | `VerificationError` | yes | post-write verification failed (possible concurrent write) |
@@ -688,6 +695,7 @@ override `retryable` per instance (marked *per-cause* below):
 | `12` | `ProfileWipeError` | no | `setup --reset` could not wipe the profile (close the browser using it) |
 | `13` | `DeviceComplianceError` | no† | the IdP refused the browser as non‑compliant — the SSO extension or the device PRT, **not** `setup` |
 | `14` | `BrowserClosedError` | yes | the dedicated window disappeared mid‑flow (a human closed it) — nothing was changed, just re‑run |
+| `15` | `ConfigurationError` | no | a required tenant setting (region / start URL) was not available from store, env, or flag |
 | `130` | — (`KeyboardInterrupt`) | — | interrupted by the user (Ctrl+C), handled only in `main()` |
 
 † `ProfileNotReadyError` and `DeviceComplianceError` are not retryable *by the tool*,

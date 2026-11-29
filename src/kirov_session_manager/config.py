@@ -6,10 +6,13 @@ this dataclass is built from the environment."""
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from kirov_session_manager.exceptions import ConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -18,6 +21,26 @@ _LOCALAPPDATA = Path(os.environ.get('LOCALAPPDATA', ''))
 #: All of this tool's local data lives under ONE folder; the individual items stay
 #: env-overridable (e.g. point the Chrome profile elsewhere via KIRO_REFRESH_PROFILE).
 _DATA_DIR = _LOCALAPPDATA / 'kirov-session-manager'
+
+
+def parse_positive_float(
+    raw: str,
+    name: str,
+) -> float:
+    """Parse a finite, strictly positive number from an env var.
+
+    :param raw: The raw value.
+    :param name: The setting's name, for the error message.
+    :return: The parsed value.
+    :raises ConfigurationError: Not a number, not finite, or not > 0.
+    """
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigurationError(f'{name}={raw!r} must be a positive number.')
+    return value
 
 
 @dataclass
@@ -52,7 +75,7 @@ class Config:
     debug_shot: Path = field(default_factory=lambda: _DATA_DIR / 'renew_approve_debug.png')
 
     # --- Timing settings (no env-var mappings as of now). *_ms values feed
-    # --- Playwright (which takes milliseconds); *_seconds values feed time.time()
+    # --- Playwright (which takes milliseconds); *_seconds values feed time.monotonic()
     # --- arithmetic / sqlite / the OIDC poll loop.
     #: Scheduler: quick-retry delay after a RETRYABLE cycle failure.
     retry_delay_seconds: int = 5
@@ -133,7 +156,7 @@ class Config:
         if 'KIRO_STATE' in e:
             cfg.state_file = Path(e['KIRO_STATE'])
         if 'KIRO_REFRESH_TTL_HOURS' in e:
-            cfg.refresh_ttl_hours = float(e['KIRO_REFRESH_TTL_HOURS'])
+            cfg.refresh_ttl_hours = parse_positive_float(e['KIRO_REFRESH_TTL_HOURS'], 'KIRO_REFRESH_TTL_HOURS')
         if 'KIRO_REGION' in e:
             cfg.region = e['KIRO_REGION']
         if 'KIRO_START_URL' in e:
