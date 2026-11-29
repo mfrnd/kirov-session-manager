@@ -317,6 +317,17 @@ files and log collectors get plain text. `--color=auto|always|never` controls it
 (default `auto`); `always` forces color, e.g. for `ksm renew --color=always | less -R`.
 The standard [`NO_COLOR`](https://no-color.org) environment variable turns `auto` off.
 
+For log shippers or `jq`, `--log-json` writes one JSON object per line instead — the
+same information, machine-readable, and never colored:
+
+```json
+{"ts": "2026-12-03T22:10:02.114+01:00", "level": "INFO", "scope": "cli", "logger": "kirov_session_manager.session", "msg": "[1/3] starting device authorization (reusing existing client)..."}
+```
+
+An `exc` key carries the traceback when a record has one. JSON is never colored,
+whatever `--color` says. Like `-v`, both `--color` and `--log-json` work before or
+after the subcommand.
+
 The full list of variables, flags, and defaults is in
 [ARCHITECTURE.md](ARCHITECTURE.md#51-configuration-env-vars--cli-overrides).
 

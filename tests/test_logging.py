@@ -2,7 +2,9 @@
 
 import argparse
 import contextlib
+import datetime
 import io
+import json
 import logging
 import sys
 import types
@@ -380,3 +382,76 @@ def test_windows_console_ansi_is_enabled_or_color_is_skipped(
 @pytest.mark.skipif(sys.platform == 'win32', reason='non-Windows terminals need no console mode')
 def test_ansi_needs_no_setup_off_windows() -> None:
     assert misc._enable_windows_ansi() is True
+
+
+# --- JSON lines -------------------------------------------------------------------------
+
+
+def test_json_formatter_emits_one_parseable_object_per_record() -> None:
+    record = logging.makeLogRecord(
+        {
+            'name': 'kirov_session_manager.session',
+            'levelno': logging.WARNING,
+            'levelname': 'WARNING',
+            'msg': 'Kiro IDE: %s -- ünïcødé stays readable',
+            'args': ('locked',),
+            'scope': 'ide',
+        }
+    )
+    line = misc.JsonFormatter().format(record)
+    assert '\n' not in line
+    assert '\x1b' not in line  # never any color codes
+    entry = json.loads(line)
+    assert entry == {
+        'ts': entry['ts'],
+        'level': 'WARNING',
+        'scope': 'ide',
+        'logger': 'kirov_session_manager.session',
+        'msg': 'Kiro IDE: locked -- ünïcødé stays readable',
+    }
+    assert datetime.datetime.fromisoformat(entry['ts']).tzinfo is not None  # ISO 8601 with offset
+    assert 'ünïcødé' in line  # ensure_ascii=False
+
+
+def _boom() -> None:
+    raise ValueError('boom')
+
+
+def test_json_formatter_includes_the_traceback_and_stack() -> None:
+    try:
+        _boom()
+    except ValueError:
+        record = logging.makeLogRecord(
+            {
+                'name': 'x',
+                'levelno': logging.ERROR,
+                'levelname': 'ERROR',
+                'msg': 'failed',
+                'exc_info': sys.exc_info(),
+                'stack_info': 'Stack (most recent call last):\n  frame',
+            }
+        )
+    entry = json.loads(misc.JsonFormatter().format(record))
+    assert entry['scope'] == 'ksm'  # no scope stamped: the engine default
+    assert 'ValueError: boom' in entry['exc']
+    assert entry['stack'].endswith('frame')
+
+
+def test_json_output_wins_over_color_even_on_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(misc, 'stream_supports_color', lambda _s: True)
+    root = logging.getLogger()
+    old_handlers, old_level = root.handlers[:], root.level
+    root.handlers = []
+    try:
+        misc.configure_logging(verbose=False, color='always', json_output=True)
+        handler = root.handlers[0]
+        assert isinstance(handler.formatter, misc.JsonFormatter)
+        assert any(isinstance(f, misc.ScopeFilter) for f in handler.filters)  # the scope still lands in JSON
+    finally:
+        root.handlers, root.level = old_handlers, old_level
+
+
+@pytest.mark.parametrize('argv', [['--log-json', 'renew'], ['renew', '--log-json']])
+def test_log_json_flag_works_before_or_after_the_subcommand(argv: list[str]) -> None:
+    assert session.parse_args(argv).log_json is True
+    assert session.parse_args(['renew']).log_json is False

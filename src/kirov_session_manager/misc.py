@@ -99,13 +99,16 @@ COLOR_MODES = ('auto', 'always', 'never')
 def configure_logging(
     verbose: bool,
     color: str = 'auto',
+    json_output: bool = False,
 ) -> None:
     """Initialize root logging for the CLI.
 
     Every line carries a scope tag (`ScopeFilter`): ``[cli]`` / ``[ide]`` for the store
     whose pass emitted it, ``[ksm]`` for the shared engine, or the library name for
     third-party output. The level and the tag are colored (`ColorFormatter`) as
-    `use_color` decides for the ``--color`` mode.
+    `use_color` decides for the ``--color`` mode. With `json_output` (``--log-json``)
+    each record is one JSON object per line (`JsonFormatter`) and color is never used,
+    whatever the mode -- escape codes would corrupt machine-readable output.
 
     ``-v`` is a deliberate **debugging** switch for authentication problems: at DEBUG,
     botocore logs complete request parameters and response bodies, which include
@@ -115,12 +118,19 @@ def configure_logging(
     fingerprints and lengths).
 
     :param verbose: Enable DEBUG-level logging (from ``-v``); INFO otherwise.
-    :param color: One of `COLOR_MODES` (from ``--color``).
+    :param color: One of `COLOR_MODES` (from ``--color``); ignored with `json_output`.
+    :param json_output: Emit JSON lines instead of text (``--log-json``); never colored.
     """
     handler = logging.StreamHandler()  # stderr
     handler.addFilter(ScopeFilter())
-    formatter_cls = ColorFormatter if use_color(color, handler.stream) else logging.Formatter
-    handler.setFormatter(formatter_cls(LOG_FORMAT, datefmt=LOG_DATEFMT))
+    formatter: logging.Formatter
+    if json_output:
+        formatter = JsonFormatter()
+    elif use_color(color, handler.stream):
+        formatter = ColorFormatter(LOG_FORMAT, datefmt=LOG_DATEFMT)
+    else:
+        formatter = logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT)
+    handler.setFormatter(formatter)
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=[handler])
 
 
@@ -148,6 +158,35 @@ def use_color(
     if mode == 'auto':
         return stream_supports_color(stream)
     raise ValueError(f'unknown color mode {mode!r} (expected one of {", ".join(COLOR_MODES)})')
+
+
+class JsonFormatter(logging.Formatter):
+    """One JSON object per record, for log shippers and ``jq``.
+
+    Keys: ``ts`` (ISO 8601 with milliseconds and the local UTC offset), ``level``,
+    ``scope`` (as in the ``[scope]`` tag), ``logger`` and ``msg`` (the fully formatted
+    message), plus ``exc`` / ``stack`` when the record carries a traceback or stack.
+    Non-ASCII stays readable (``ensure_ascii=False``); the output never contains ANSI
+    escape codes.
+    """
+
+    def format(
+        self,
+        record: logging.LogRecord,
+    ) -> str:
+        """:return: The record as a single-line JSON object."""
+        entry: dict[str, str] = {
+            'ts': datetime.datetime.fromtimestamp(record.created).astimezone().isoformat(timespec='milliseconds'),
+            'level': record.levelname,
+            'scope': str(getattr(record, 'scope', ENGINE_SCOPE)),
+            'logger': record.name,
+            'msg': record.getMessage(),
+        }
+        if record.exc_info:
+            entry['exc'] = self.formatException(record.exc_info)
+        if record.stack_info:
+            entry['stack'] = self.formatStack(record.stack_info)
+        return json.dumps(entry, ensure_ascii=False)
 
 
 #: SGR sequences for the colored console. Deliberately few: the level and the scope

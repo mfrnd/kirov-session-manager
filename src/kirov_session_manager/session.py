@@ -2088,6 +2088,12 @@ def parse_args(
         default=argparse.SUPPRESS,
         help='Color the log: auto, always or never (see the top-level --color).',
     )
+    common.add_argument(
+        '--log-json',
+        action='store_true',
+        default=argparse.SUPPRESS,
+        help='Log one JSON object per line (see the top-level --log-json).',
+    )
 
     ap = argparse.ArgumentParser(
         allow_abbrev=False,  # exact flags only: e.g. --cli must not silently mean --cli-db
@@ -2106,6 +2112,14 @@ def parse_args(
         help=(
             'Color the log: auto (default; only on an interactive terminal, and not when '
             'NO_COLOR is set), always (e.g. for `less -R`; wins over NO_COLOR) or never.'
+        ),
+    )
+    ap.add_argument(
+        '--log-json',
+        action='store_true',
+        help=(
+            'Log one JSON object per line (ts, level, scope, logger, msg; exc on errors) for '
+            'log shippers and jq. Never colored.'
         ),
     )
     # --- Global config overrides: one per KIRO_* env var, CLI winning over env
@@ -2984,7 +2998,11 @@ def main() -> int:
     """
     args = parse_args()
     _apply_cli_overrides(args)  # CLI wins over the KIRO_* env vars (which won over defaults)
-    configure_logging(args.verbose, color=getattr(args, 'color', 'auto'))
+    configure_logging(
+        args.verbose,
+        color=getattr(args, 'color', 'auto'),
+        json_output=getattr(args, 'log_json', False),
+    )
     # Before anything spawns Playwright: a terminal-injected Node debugger makes the
     # driver hang on exit (see _detach_node_debugger).
     _detach_node_debugger()
