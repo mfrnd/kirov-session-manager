@@ -7,7 +7,6 @@ this dataclass is built from the environment."""
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,20 +20,6 @@ _LOCALAPPDATA = Path(os.environ.get('LOCALAPPDATA', ''))
 _DATA_DIR = _LOCALAPPDATA / 'kirov-session-manager'
 
 
-def parse_scopes(
-    raw: str,
-) -> list[str]:
-    """Split a comma/space-separated scopes string into a list.
-
-    Shared by the ``KIRO_SCOPES`` env loader and the ``--scopes`` CLI overlay so
-    both accept the same syntax.
-
-    :param raw: The raw scopes string (e.g. ``'a:b, c:d  e:f'``).
-    :return: The non-empty scope tokens.
-    """
-    return [s for s in re.split(r'[,\s]+', raw) if s]
-
-
 @dataclass
 class Config:
     """Every runtime tunable of the tool in one place.
@@ -42,8 +27,9 @@ class Config:
     Instances are built via `from_env` (defaults + `KIRO_*` env overrides).
     """
 
-    #: Kiro CLI's auth store (env: KIRO_DB).
-    db: Path = field(default_factory=lambda: _LOCALAPPDATA / 'Kiro-Cli' / 'data.sqlite3')
+    #: Kiro CLI's SQLite data store -- token, client registration and Q Developer
+    #: profile (env: KIRO_CLI_DB; flag: --cli-db).
+    cli_db: Path = field(default_factory=lambda: _LOCALAPPDATA / 'Kiro-Cli' / 'data.sqlite3')
     #: The dedicated Chrome profile dir (env: KIRO_REFRESH_PROFILE).
     ded_profile: Path = field(default_factory=lambda: _DATA_DIR / 'chrome-profile')
     #: Sidecar file tracking the refresh token's expiry (env: KIRO_STATE).
@@ -55,14 +41,8 @@ class Config:
     region: str = ''
     #: IdC start URL (env: KIRO_START_URL; no tenant-specific default).
     start_url: str = ''
-    #: OAuth scopes (env: KIRO_SCOPES, comma/space separated; self-heal fallback).
-    scopes: list[str] = field(
-        default_factory=lambda: [
-            'codewhisperer:completions',
-            'codewhisperer:analysis',
-            'codewhisperer:conversations',
-        ],
-    )
+    # OAuth scopes are deliberately NOT configurable: each Kiro app registers a fixed
+    # set, so they are a constant of the store backend (stores.CLI_SCOPES).
     #: Pin a specific Q Developer profile ARN (env: KIRO_PROFILE_ARN). Only matters
     #: when the account exposes multiple profiles and kiro-cli has none stored yet;
     #: empty -> use the single available one, or the first with a warning.
@@ -145,8 +125,8 @@ class Config:
         """
         e = os.environ if env is None else env
         cfg = cls()
-        if 'KIRO_DB' in e:
-            cfg.db = Path(e['KIRO_DB'])
+        if 'KIRO_CLI_DB' in e:
+            cfg.cli_db = Path(e['KIRO_CLI_DB'])
         if 'KIRO_REFRESH_PROFILE' in e:
             cfg.ded_profile = Path(e['KIRO_REFRESH_PROFILE'])
         if 'KIRO_STATE' in e:
@@ -157,8 +137,6 @@ class Config:
             cfg.region = e['KIRO_REGION']
         if 'KIRO_START_URL' in e:
             cfg.start_url = e['KIRO_START_URL']
-        if 'KIRO_SCOPES' in e:
-            cfg.scopes = parse_scopes(e['KIRO_SCOPES'])
         if 'KIRO_PROFILE_ARN' in e:
             cfg.profile_arn = e['KIRO_PROFILE_ARN']
         return cfg

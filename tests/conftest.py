@@ -70,7 +70,7 @@ def kiro_env(
     profile = tmp_path / 'chrome-profile'
     profile.mkdir()
     (profile / 'Default').mkdir()  # non-empty => "established"
-    monkeypatch.setattr(session.CONFIG, 'db', db)
+    monkeypatch.setattr(session.CONFIG, 'cli_db', db)
     monkeypatch.setattr(session.CONFIG, 'state_file', tmp_path / 'refresh-state.json')
     monkeypatch.setattr(session.CONFIG, 'ded_profile', profile)
     monkeypatch.setattr(session.CONFIG, 'debug_shot', tmp_path / 'debug.png')

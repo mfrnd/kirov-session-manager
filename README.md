@@ -210,11 +210,14 @@ Global flags (data locations and the SSO instance) precede the subcommand; two
 renew-only flags sit on `renew`:
 
 ```powershell
-uv run kirov-session-manager --db D:\alt\data.sqlite3 --region eu-central-1 status
+uv run kirov-session-manager --cli-db D:\alt\data.sqlite3 --region eu-central-1 status
 uv run kirov-session-manager renew --profile-arn arn:aws:codewhisperer:eu-central-1:123:profile/ABC
 ```
 
-The full list of variables, flags, scopes, and defaults is in
+OAuth scopes are not configurable: the Kiro CLI registers a fixed set, and the tool
+uses it whenever it has to register a client itself.
+
+The full list of variables, flags, and defaults is in
 [ARCHITECTURE.md](ARCHITECTURE.md#51-configuration-env-vars--cli-overrides).
 
 ## Migrating from the monorepo version

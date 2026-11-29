@@ -36,6 +36,17 @@ TOKEN_KEY = 'kirocli:odic:token'  # noqa: S105 -- sqlite row key name, not a sec
 REG_KEY = 'kirocli:odic:device-registration'
 PROFILE_KEY = 'api.codewhisperer.profile'
 
+#: The OAuth scopes the Kiro CLI registers its client with. They are a property of the
+#: APP, not of the org or the user: the app's backend expects exactly these. They are
+#: only needed when this tool registers a client itself (a from-scratch PKCE login after
+#: a logout); a renewal reuses the app's own client, and scopes the store already
+#: records always win. So they are fixed here rather than configurable.
+CLI_SCOPES: tuple[str, ...] = (
+    'codewhisperer:completions',
+    'codewhisperer:analysis',
+    'codewhisperer:conversations',
+)
+
 
 def _stored_profile(
     con: sqlite3.Connection,
@@ -73,6 +84,10 @@ class StoreSession(ABC):
     Reads return ``{}`` / ``None`` for an absent record rather than raising, because a
     logged-out store (no token/registration) is a normal, self-healing state.
     """
+
+    #: The scopes to register when minting from scratch (no stored token/registration
+    #: to copy them from): that app's own fixed set (`CLI_SCOPES`).
+    default_scopes: tuple[str, ...] = CLI_SCOPES
 
     @abstractmethod
     def read_token(
@@ -249,7 +264,7 @@ class KiroCliStore(AuthStore):
         config: Config,
     ) -> None:
         """
-        :param config: The process configuration; ``db`` / ``db_timeout_seconds``
+        :param config: The process configuration; ``cli_db`` / ``db_timeout_seconds``
             are read lazily at `open` so CLI/env overrides already applied win.
         """
         self._config = config
@@ -258,12 +273,12 @@ class KiroCliStore(AuthStore):
     def location(
         self,
     ) -> str:
-        return str(self._config.db)
+        return str(self._config.cli_db)
 
     def exists(
         self,
     ) -> bool:
-        return self._config.db.is_file()
+        return self._config.cli_db.is_file()
 
     @contextlib.contextmanager
     def open(
@@ -278,7 +293,7 @@ class KiroCliStore(AuthStore):
         :raises StoreError: The DB file is missing (non-retryable) or its ``auth_kv``
             table cannot be read (retryable -- a running Kiro may hold the lock).
         """
-        db = self._config.db
+        db = self._config.cli_db
         if not db.is_file():
             raise StoreError(f'sqlite store not found: {db}')
         con = sqlite3.connect(db, timeout=self._config.db_timeout_seconds)

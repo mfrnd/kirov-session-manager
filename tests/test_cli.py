@@ -23,7 +23,7 @@ from kirov_session_manager.exceptions import (
 # Every CONFIG field an override flag can touch -- pre-registering these via monkeypatch
 # (to their current value) lets pytest restore them after a test that calls
 # _apply_cli_overrides, which mutates CONFIG directly rather than through monkeypatch.
-_OVERRIDABLE = ('db', 'state_file', 'ded_profile', 'region', 'start_url', 'scopes', 'refresh_ttl_hours', 'profile_arn')
+_OVERRIDABLE = ('cli_db', 'state_file', 'ded_profile', 'region', 'start_url', 'refresh_ttl_hours', 'profile_arn')
 
 
 def test_parse_args_setup_manual() -> None:
@@ -42,12 +42,11 @@ def test_parse_args_subcommands_and_flags() -> None:
 
 def test_parse_args_global_overrides_precede_subcommand() -> None:
     args = session.parse_args(
-        ['--db', r'X:\s.sqlite3', '--region', 'us-east-1', '--scopes', 'a:b, c:d', 'status'],
+        ['--cli-db', r'X:\s.sqlite3', '--region', 'us-east-1', 'status'],
     )
     assert args.command == 'status'
-    assert args.db == Path(r'X:\s.sqlite3')
+    assert args.cli_db == Path(r'X:\s.sqlite3')
     assert args.region == 'us-east-1'
-    assert args.scopes == ['a:b', 'c:d']  # parsed to a list by the shared parser
 
 
 def test_parse_args_renew_scoped_overrides() -> None:
@@ -67,22 +66,20 @@ def test_apply_cli_overrides_win_over_env(
     for name in _OVERRIDABLE:
         monkeypatch.setattr(session.CONFIG, name, getattr(session.CONFIG, name))
     args = argparse.Namespace(
-        db=Path(r'X:\cli.sqlite3'),
+        cli_db=Path(r'X:\cli.sqlite3'),
         state=Path(r'X:\cli-state.json'),
         refresh_profile=Path(r'X:\cli-profile'),
         region='ap-south-1',
         start_url='https://cli.awsapps.com/start/',
-        scopes=['x:y', 'z:w'],
         refresh_ttl_hours=3.5,
         profile_arn='arn:cli',
     )
     session._apply_cli_overrides(args)
-    assert session.CONFIG.db == Path(r'X:\cli.sqlite3')
+    assert session.CONFIG.cli_db == Path(r'X:\cli.sqlite3')
     assert session.CONFIG.state_file == Path(r'X:\cli-state.json')
     assert session.CONFIG.ded_profile == Path(r'X:\cli-profile')
     assert session.CONFIG.region == 'ap-south-1'
     assert session.CONFIG.start_url == 'https://cli.awsapps.com/start/'
-    assert session.CONFIG.scopes == ['x:y', 'z:w']
     assert session.CONFIG.refresh_ttl_hours == 3.5  # noqa: PLR2004
     assert session.CONFIG.profile_arn == 'arn:cli'
 
@@ -489,3 +486,9 @@ def test_status_unset_profile_needs_no_probe(
 def test_parse_args_status_no_probe() -> None:
     assert session.parse_args(['status', '--no-probe']).no_probe is True
     assert session.parse_args(['status']).no_probe is False
+
+
+def test_scopes_are_not_configurable() -> None:
+    """Each Kiro app registers a fixed scope set, so there is no flag to change it."""
+    with pytest.raises(SystemExit):
+        session.parse_args(['--scopes', 'a:b', 'status'])

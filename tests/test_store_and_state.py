@@ -37,7 +37,7 @@ def test_open_store_missing_db_is_non_retryable(
     kiro_env: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session.CONFIG, 'db', kiro_env.tmp / 'nope.sqlite3')
+    monkeypatch.setattr(session.CONFIG, 'cli_db', kiro_env.tmp / 'nope.sqlite3')
     with pytest.raises(StoreError) as exc, session.open_store():
         pass
     assert exc.value.retryable is False
@@ -50,7 +50,7 @@ def test_open_store_unreadable_db_is_retryable(
 ) -> None:
     empty = tmp_path / 'empty.sqlite3'
     sqlite3.connect(empty).close()  # valid DB, no auth_kv table
-    monkeypatch.setattr(session.CONFIG, 'db', empty)
+    monkeypatch.setattr(session.CONFIG, 'cli_db', empty)
     with pytest.raises(StoreError) as exc, session.open_store():
         pass
     assert exc.value.retryable is True
@@ -121,7 +121,7 @@ def test_derive_start_url_without_store(
     kiro_env: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session.CONFIG, 'db', kiro_env.tmp / 'gone.sqlite3')
+    monkeypatch.setattr(session.CONFIG, 'cli_db', kiro_env.tmp / 'gone.sqlite3')
     monkeypatch.setattr(session.CONFIG, 'start_url', 'https://example.awsapps.com/start/')
     assert session._derive_start_url() == 'https://example.awsapps.com/start/'
 

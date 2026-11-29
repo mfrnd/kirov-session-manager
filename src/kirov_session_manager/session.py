@@ -68,15 +68,16 @@ credentials are resolved. `uv run` uses the project's .venv automatically -- no 
 venv/pip activation needed.
 
 Local data (dedicated Chrome profile, refresh-expiry state) lives under
-%LOCALAPPDATA%\\kirov-session-manager\\ by default. Env overrides: KIRO_DB,
-KIRO_REFRESH_PROFILE (point the dedicated profile dir elsewhere), KIRO_REGION,
-KIRO_START_URL, KIRO_SCOPES (used to self-heal after logout), KIRO_STATE
+%LOCALAPPDATA%\\kirov-session-manager\\ by default. Env overrides: KIRO_CLI_DB (the
+Kiro CLI data store), KIRO_REFRESH_PROFILE (point the dedicated profile dir
+elsewhere), KIRO_REGION, KIRO_START_URL (used to self-heal after logout), KIRO_STATE
 (refresh-expiry sidecar file), KIRO_REFRESH_TTL_HOURS (the org's IdC session
-duration, default 8), KIRO_PROFILE_ARN (pin the Q Developer profile). Each has a
-matching CLI flag that wins over the env var (CLI > env > default): the data /
-SSO-instance settings are global and precede the subcommand (--db, --state,
---refresh-profile, --region, --start-url, --scopes), while --refresh-ttl-hours
-and --profile-arn are renew-scoped (they only affect a renewal).
+duration, default 8), KIRO_PROFILE_ARN (pin the Q Developer profile). OAuth scopes
+are not configurable: the Kiro CLI registers a fixed set (stores.CLI_SCOPES). Each
+setting has a matching CLI flag that wins over the env var (CLI > env > default): the
+data / SSO-instance settings are global and precede the subcommand (--cli-db, --state,
+--refresh-profile, --region, --start-url), while --refresh-ttl-hours and
+--profile-arn are renew-scoped (they only affect a renewal).
 Run with the Kiro CLI closed so it does not lock the sqlite auth store.
 Secrets are never logged. Exit codes: 0 = success, non-zero = failure.
 """
@@ -110,7 +111,7 @@ from botocore import UNSIGNED
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import BotoCoreError, ClientError
 
-from kirov_session_manager.config import Config, parse_scopes
+from kirov_session_manager.config import Config
 from kirov_session_manager.exceptions import (
     ApplicationError,
     ApprovalTimeoutError,
@@ -1753,7 +1754,7 @@ def parse_args(
     :return: The parsed namespace (``command``, ``verbose``, and per-subcommand flags).
     """
     # `default=SUPPRESS` so a subcommand's -v doesn't overwrite a top-level -v with False.
-    common = argparse.ArgumentParser(add_help=False)
+    common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     common.add_argument(
         '-v',
         '--verbose',
@@ -1763,6 +1764,7 @@ def parse_args(
     )
 
     ap = argparse.ArgumentParser(
+        allow_abbrev=False,  # exact flags only: e.g. --cli must not silently mean --cli-db
         description='Keep a Kiro CLI SSO-OIDC session alive via a dedicated Chrome profile.',
     )
     ap.add_argument(
@@ -1775,9 +1777,14 @@ def parse_args(
     # (see _apply_cli_overrides). These identify the system the tool operates on --
     # data locations plus the SSO instance -- and every subcommand honours them, so
     # they live on the top-level parser and precede the subcommand:
-    #   kirov-session-manager --db PATH --region REGION renew
+    #   kirov-session-manager --cli-db PATH --region REGION renew
     # Default is None so "not given" is distinguishable from an explicit value.
-    ap.add_argument('--db', type=Path, metavar='PATH', help='Kiro auth store (env KIRO_DB).')
+    ap.add_argument(
+        '--cli-db',
+        type=Path,
+        metavar='PATH',
+        help="Kiro CLI's data store, data.sqlite3: token, client registration, profile (env KIRO_CLI_DB).",
+    )
     ap.add_argument('--state', type=Path, metavar='PATH', help='Refresh-expiry sidecar file (env KIRO_STATE).')
     ap.add_argument(
         '--refresh-profile',
@@ -1787,12 +1794,6 @@ def parse_args(
     )
     ap.add_argument('--region', metavar='REGION', help='SSO-OIDC region; self-heal fallback (env KIRO_REGION).')
     ap.add_argument('--start-url', metavar='URL', help='IdC start URL; self-heal fallback (env KIRO_START_URL).')
-    ap.add_argument(
-        '--scopes',
-        type=parse_scopes,
-        metavar='"a:b c:d"',
-        help='Comma/space-separated OAuth scopes; self-heal fallback (env KIRO_SCOPES).',
-    )
     sub = ap.add_subparsers(
         dest='command',
         required=True,
@@ -1801,6 +1802,7 @@ def parse_args(
 
     sp_setup = sub.add_parser(
         'setup',
+        allow_abbrev=False,
         parents=[common],
         help=(
             'Log the dedicated Chrome profile in (silently if the device can vouch for itself). '
@@ -1824,6 +1826,7 @@ def parse_args(
 
     sp_renew = sub.add_parser(
         'renew',
+        allow_abbrev=False,
         parents=[common],
         help="Mint a fresh refresh token and write it to Kiro's auth store.",
     )
@@ -1881,6 +1884,7 @@ def parse_args(
 
     sp_status = sub.add_parser(
         'status',
+        allow_abbrev=False,
         parents=[common],
         help='Show the current session/token status (never writes the auth store).',
     )
@@ -1935,7 +1939,9 @@ def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts trace
         'IAM Identity Center start URL',
         '--start-url URL / KIRO_START_URL',
     )
-    scopes = token.get('scopes') or reg.get('scopes') or CONFIG.scopes
+    # The scopes the store itself records (the app's own registration) win; the
+    # backend's fixed set is only the fallback for a store that records none.
+    scopes = list(token.get('scopes') or reg.get('scopes') or store.default_scopes)
     old_refresh = token.get('refresh_token', '')
 
     if args.check_expiry is not None:
@@ -2401,8 +2407,8 @@ def _apply_cli_overrides(
 
     :param args: The parsed CLI namespace.
     """
-    if getattr(args, 'db', None) is not None:
-        CONFIG.db = args.db
+    if getattr(args, 'cli_db', None) is not None:
+        CONFIG.cli_db = args.cli_db
     if getattr(args, 'state', None) is not None:
         CONFIG.state_file = args.state
     if getattr(args, 'refresh_profile', None) is not None:
@@ -2411,8 +2417,6 @@ def _apply_cli_overrides(
         CONFIG.region = args.region
     if getattr(args, 'start_url', None) is not None:
         CONFIG.start_url = args.start_url
-    if getattr(args, 'scopes', None) is not None:
-        CONFIG.scopes = args.scopes  # argparse already parsed the string to a list
     if getattr(args, 'refresh_ttl_hours', None) is not None:
         CONFIG.refresh_ttl_hours = args.refresh_ttl_hours
     if getattr(args, 'profile_arn', None) is not None:

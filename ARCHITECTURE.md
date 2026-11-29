@@ -100,7 +100,7 @@ garbage; the refresh still succeeded and Kiro wrote a refreshed token back to di
 ```mermaid
 flowchart TD
     entry["kirov-session-manager (kirov_session_manager/session.py)"]
-    entry -->|"read region / start_url / scopes<br/>(from auth_kv, else env defaults)"| branch{registration present?}
+    entry -->|"read region / start_url / scopes<br/>(from the store, else flag/env;<br/>scopes else the app's fixed set)"| branch{registration present?}
 
     branch -->|yes| dev["DEVICE AUTHORIZATION FLOW<br/>(reuse Kiro's existing client)"]
     branch -->|"no (post-logout)"| pkce["PKCE AUTHORIZATION-CODE FLOW<br/>(self-register like kiro-cli)"]
@@ -457,7 +457,9 @@ One backend implements it:
 
 A logged‑out store has no client registration to reuse; the CLI backend then
 self‑registers a public client the way `kiro-cli` does, via the PKCE flow (verified:
-the backend accepts such tokens).
+the backend accepts such tokens). It registers the CLI's fixed scope set
+(`default_scopes` = `CLI_SCOPES`), because scopes are a property of the app's client
+registration, not of the org, the user or the token (see §5.1).
 
 ---
 
@@ -484,7 +486,7 @@ uv run kirov-session-manager setup --manual            # force the window: diffe
 uv run kirov-session-manager setup --reset             # wipe the dedicated profile first, set up from scratch
 uv run kirov-session-manager status                    # show current session/token status (read-only)
 uv run kirov-session-manager -v renew                  # DEBUG logging (works before or after the subcommand)
-uv run kirov-session-manager --db D:\alt.sqlite3 status  # global override precedes the subcommand (see 5.1)
+uv run kirov-session-manager --cli-db D:\alt.sqlite3 status  # global override precedes the subcommand (see 5.1)
 ```
 
 `setup` is **not a prerequisite for `renew`**, and the split is deliberate rather than
@@ -507,24 +509,33 @@ never clobbers the env value). Every env var has a matching flag.
 
 The flags fall into two scopes. **Global** flags identify the system the tool
 operates on — data locations plus the SSO instance — and are honoured by every
-subcommand, so they **precede the subcommand**: `kirov-session-manager --db PATH renew`.
+subcommand, so they **precede the subcommand**: `kirov-session-manager --cli-db PATH renew`.
 The remaining two only affect a renewal (nothing else reads them), so they are
 **`renew`‑scoped**, alongside `--headed` / `--check-expiry` / `--schedule`:
 `kirov-session-manager renew --profile-arn ARN`.
 
 | Env var | CLI flag (scope) | Meaning | Default |
 | -- | -- | -- | -- |
-| `KIRO_DB` | `--db` (global) | Path to the auth SQLite store | `%LOCALAPPDATA%\Kiro-Cli\data.sqlite3` |
+| `KIRO_CLI_DB` | `--cli-db` (global) | Path to the Kiro **CLI**'s SQLite data store (`data.sqlite3`: the session token, the client registration and the Q Developer profile). Named for the store it belongs to, like `--no-cli` | `%LOCALAPPDATA%\Kiro-Cli\data.sqlite3` (Win) / `~/.local/share/kiro-cli/data.sqlite3` (Linux) |
 | `KIRO_STATE` | `--state` (global) | Sidecar file tracking the refresh token's expiry (fingerprint + mint time + TTL) | `%LOCALAPPDATA%\kirov-session-manager\refresh-state.json` |
 | `KIRO_REFRESH_PROFILE` | `--refresh-profile` (global) | Dedicated Chrome profile dir | `%LOCALAPPDATA%\kirov-session-manager\chrome-profile` |
 | `KIRO_REGION` | `--region` (global) | Region (self‑heal fallback) | *(required when absent from the store)* |
 | `KIRO_START_URL` | `--start-url` (global) | IdC start URL (self‑heal fallback) | *(required when absent from the store)* |
-| `KIRO_SCOPES` | `--scopes` (global) | Comma/space‑separated scopes (self‑heal fallback) | `codewhisperer:completions,codewhisperer:analysis,codewhisperer:conversations` |
 | `KIRO_REFRESH_TTL_HOURS` | `--refresh-ttl-hours` (renew) | The org's IdC session duration — the refresh token's lifetime from mint | `8` |
 | `KIRO_PROFILE_ARN` | `--profile-arn` (renew) | Pin a specific Q Developer profile ARN (only consulted when kiro-cli has none stored and the account exposes several); empty → the sole profile, or the first with a warning | *(empty)* |
 
-The store's own values are always preferred for region/start-url/scopes; those
-three settings (env or flag) matter only when the store was wiped (post‑logout).
+The store's own values are always preferred for region and start URL; those two
+settings (env or flag) matter only when the store was wiped (post‑logout) or never
+existed.
+
+**OAuth scopes are deliberately not configurable.** They are a property of each Kiro
+*app*, not of the org or the user: the app's backend expects exactly the set its own
+client registers. The tool needs them only when it registers a client itself (a
+from‑scratch PKCE login after a logout). A renewal reuses the app's existing client and
+never sends them. They are therefore a constant of the store backend:
+`stores.CLI_SCOPES` (`codewhisperer:completions`, `analysis`, `conversations`). Scopes a
+store already records always win over these. Making them configurable would only add a
+way to mint a client Kiro cannot fully use.
 
 ---
 
@@ -572,8 +583,8 @@ managers on the way up.
     propagates — traceback, non-zero exit.
 
   Each `run_once` cycle (`_renew_cycle`):
-  1. Read `token` / `reg` rows (either may be absent) and derive `region` / `start_url` /
-     `scopes` (store → env defaults).
+  1. Read `token` / `reg` rows (either may be absent) and derive `region` / `start_url`
+     (store → env/flag) and `scopes` (store → the backend's fixed set).
   2. If `--check-expiry N`: consult the sidecar state for the **refresh token's**
      tracked expiry; skip (return 0) unless it is within N min. Unknown expiry
      (cold start, or the stored token's fingerprint doesn't match a mint of ours)
