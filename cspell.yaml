@@ -45,6 +45,7 @@ words:
   - domcontentloaded
   - FURB
   - isort
+  - Intune
   - mccabe
   - pycodestyle
   - pylint

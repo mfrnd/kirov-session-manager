@@ -133,6 +133,18 @@ class BrowserClosedError(ApplicationError):
     retryable = True
 
 
+class BrowserNotInstalledError(ApplicationError):
+    """The selected browser channel (``--browser`` / ``KIRO_BROWSER``) is not installed,
+    so Playwright cannot launch it.
+
+    Distinct from `ChromeLaunchError` (a busy profile, which is transient) because this
+    is not retryable: the user must install that browser or pick another. Fixing it
+    needs an install + restart, not a `setup` in another terminal, so it is not
+    `human_recoverable` either -- a scheduler exits with this code rather than polling."""
+
+    code = 16
+
+
 class SetupTimeoutError(ApplicationError):
     """Interactive setup timed out (needs the human)."""
 

@@ -75,6 +75,11 @@ def _ide_app_dir() -> Path:
 _DATA_DIR = _data_home() / 'kirov-session-manager'
 
 
+#: Playwright browser channels the dedicated profile may use. Shared by the ``--browser``
+#: flag and ``KIRO_BROWSER`` so the two accept exactly the same values.
+BROWSER_CHANNELS = ('chrome', 'msedge', 'chrome-beta', 'chrome-dev', 'msedge-beta', 'msedge-dev')
+
+
 def parse_positive_float(
     raw: str,
     name: str,
@@ -145,6 +150,11 @@ class Config:
     #: Diagnostic screenshot target. It can show account details, so it lives in the
     #: tool's own data directory rather than the (shared, predictable) working directory.
     debug_shot: Path = field(default_factory=lambda: _DATA_DIR / 'renew_approve_debug.png')
+    #: Playwright browser channel for the dedicated profile (env: KIRO_BROWSER; one of
+    #: `BROWSER_CHANNELS`). Default 'chrome'. On Linux, 'msedge' is the browser that
+    #: integrates with the Microsoft identity broker for Entra Conditional Access
+    #: (see ARCHITECTURE/README).
+    browser_channel: str = 'chrome'
 
     # --- Timing settings (no env-var mappings as of now). *_ms values feed
     # --- Playwright (which takes milliseconds); *_seconds values feed time.monotonic()
@@ -241,4 +251,11 @@ class Config:
             cfg.start_url = e['KIRO_START_URL']
         if 'KIRO_PROFILE_ARN' in e:
             cfg.profile_arn = e['KIRO_PROFILE_ARN']
+        if 'KIRO_BROWSER' in e:
+            if e['KIRO_BROWSER'] not in BROWSER_CHANNELS:
+                raise ConfigurationError(
+                    f'KIRO_BROWSER={e["KIRO_BROWSER"]!r} is not a supported browser channel '
+                    f'(choose one of: {", ".join(BROWSER_CHANNELS)}).'
+                )
+            cfg.browser_channel = e['KIRO_BROWSER']
         return cfg

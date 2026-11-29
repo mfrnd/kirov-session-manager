@@ -34,6 +34,7 @@ _OVERRIDABLE = (
     'ide_token_file',
     'ide_profile_file',
     'ide_app_dir',
+    'browser_channel',
 )
 
 

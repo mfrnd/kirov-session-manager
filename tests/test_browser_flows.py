@@ -16,6 +16,7 @@ from test_oidc import FakeOIDC
 from kirov_session_manager import session
 from kirov_session_manager.exceptions import (
     BrowserClosedError,
+    BrowserNotInstalledError,
     ChromeLaunchError,
     ProfileNotReadyError,
     ProfileWipeError,
@@ -257,6 +258,33 @@ def test_launch_closed_browser_is_distinguished_from_a_busy_profile(
     with pytest.raises(ChromeLaunchError) as excinfo:
         session.approve_in_dedicated('https://consent', headless=True)
     assert 'already open' in str(excinfo.value)
+
+
+def test_browser_not_installed_is_its_own_error(
+    kiro_env: SimpleNamespace,
+    fake_browser: SimpleNamespace,
+) -> None:
+    # A missing browser channel is distinct from a busy profile and names the remedy.
+    fake_browser.launch_error = 'not-installed'
+    with pytest.raises(BrowserNotInstalledError) as excinfo:
+        session.approve_in_dedicated('https://consent', headless=True)
+    assert '--browser' in str(excinfo.value)
+
+
+def test_browser_not_installed_detection() -> None:
+    assert session._browser_not_installed(Exception("distribution 'msedge' is not found at /x")) is True
+    assert session._browser_not_installed(Exception('Run "playwright install chrome"')) is True
+    assert session._browser_not_installed(Exception('profile is locked')) is False
+
+
+def test_browser_flag_overrides_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session.CONFIG, 'browser_channel', 'chrome')
+    args = session.parse_args(['--browser', 'msedge', 'renew'])
+    assert args.browser == 'msedge'
+    session._apply_cli_overrides(args)
+    assert session.CONFIG.browser_channel == 'msedge'
 
 
 def test_setup_closed_before_login_page_says_no_session_was_saved(

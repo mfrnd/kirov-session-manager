@@ -97,13 +97,14 @@ def test_exception_codes_and_retryability() -> None:
         for c in vars(exceptions).values()
         if isinstance(c, type) and issubclass(c, exceptions.ApplicationError)
     }
-    assert len(codes) == 16  # noqa: PLR2004
+    assert len(codes) == 17  # noqa: PLR2004
     assert codes['StoreError'] == (1, False)
     assert codes['ConfigurationError'] == (15, False)
     assert codes['DbWriteError'] == (3, True)
     assert codes['ProfileNotReadyError'] == (8, False)
     assert codes['ProfileWipeError'] == (12, False)
     assert codes['DeviceComplianceError'] == (13, False)
+    assert codes['BrowserNotInstalledError'] == (16, False)
     # A closed window is the user's own doing and costs nothing to retry, so unlike
     # the other browser failures it is retryable WITHOUT being human_recoverable.
     assert codes['BrowserClosedError'] == (14, True)

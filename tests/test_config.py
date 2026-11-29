@@ -17,6 +17,7 @@ def test_defaults_without_env() -> None:
     assert cfg.start_url == ''
     assert not hasattr(cfg, 'scopes')  # scopes are fixed per app, not configuration
     assert cfg.profile_arn == ''
+    assert cfg.browser_channel == 'chrome'
     assert cfg.debug_shot.name == 'renew_approve_debug.png'
     assert cfg.ide_token_file.name == 'kiro-auth-token.json'
     assert cfg.ide_profile_file.name == 'profile.json'
@@ -38,6 +39,7 @@ def test_env_overrides_every_field() -> None:
             'KIRO_IDE_TOKEN_FILE': r'X:\ide\kiro-auth-token.json',
             'KIRO_IDE_PROFILE_FILE': r'X:\ide\profile.json',
             'KIRO_IDE_APP_DIR': r'X:\ide\app',
+            'KIRO_BROWSER': 'msedge',
         },
     )
     assert cfg.cli_db == Path(r'X:\store.sqlite3')
@@ -50,6 +52,7 @@ def test_env_overrides_every_field() -> None:
     assert cfg.ide_token_file == Path(r'X:\ide\kiro-auth-token.json')
     assert cfg.ide_profile_file == Path(r'X:\ide\profile.json')
     assert cfg.ide_app_dir == Path(r'X:\ide\app')
+    assert cfg.browser_channel == 'msedge'
 
 
 def test_scope_env_vars_are_ignored() -> None:

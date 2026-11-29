@@ -616,6 +616,7 @@ The remaining two only affect a renewal (nothing else reads them), so they are
 | `KIRO_REFRESH_PROFILE` | `--refresh-profile` (global) | Dedicated Chrome profile dir | `%LOCALAPPDATA%\kirov-session-manager\chrome-profile` |
 | `KIRO_REGION` | `--region` (global) | Region (self‑heal fallback) | *(required when absent from the store)* |
 | `KIRO_START_URL` | `--start-url` (global) | IdC start URL (self‑heal fallback) | *(required when absent from the store)* |
+| `KIRO_BROWSER` | `--browser` (global) | Playwright browser channel for the dedicated profile (chrome / msedge / …); msedge is the PRT‑capable browser on Linux | `chrome` |
 | `KIRO_REFRESH_TTL_HOURS` | `--refresh-ttl-hours` (renew) | The org's IdC session duration — the refresh token's lifetime from mint | `8` |
 | `KIRO_PROFILE_ARN` | `--profile-arn` (renew) | Pin a specific Q Developer profile ARN (only consulted when kiro-cli has none stored and the account exposes several); empty → the sole profile, or the first with a warning | *(empty)* |
 
@@ -795,13 +796,14 @@ override `retryable` per instance (marked *per-cause* below):
 | `5` | `TokenError` | yes | `create-token` / approval / browser failed or timed out — a fresh cycle restarts the flow |
 | `6` | `NoRefreshTokenError` | no | token response had no refresh token (scope/policy) |
 | `8` | `ProfileNotReadyError` | no† | dedicated profile not set up / SSO expired — needs `setup` |
-| `9` | `ChromeLaunchError` | yes | dedicated Chrome failed to launch (profile busy, e.g. the Playwright MCP) |
+| `9` | `ChromeLaunchError` | yes | dedicated browser failed to launch (profile busy, e.g. the Playwright MCP) |
 | `10` | `SetupTimeoutError` | no | interactive setup timed out |
 | `11` | `RegisterClientError` | per-cause | `register-client` failed — network/throttling (yes) vs API rejection (no) |
 | `12` | `ProfileWipeError` | no | `setup --reset` could not wipe the profile (close the browser using it) |
 | `13` | `DeviceComplianceError` | no† | the IdP refused the browser as non‑compliant — the SSO extension or the device PRT, **not** `setup` |
 | `14` | `BrowserClosedError` | yes | the dedicated window disappeared mid‑flow (a human closed it) — nothing was changed, just re‑run |
 | `15` | `ConfigurationError` | no | a required tenant setting (region / start URL) was not available from store, env, or flag |
+| `16` | `BrowserNotInstalledError` | no | the `--browser` channel is not installed — install it or choose another |
 | `130` | — (`KeyboardInterrupt`) | — | interrupted by the user (Ctrl+C), handled only in `main()` |
 
 † `ProfileNotReadyError` and `DeviceComplianceError` are not retryable *by the tool*,

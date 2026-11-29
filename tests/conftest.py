@@ -361,6 +361,11 @@ class FakePlaywright:
     def launch_persistent_context(self, **_kw: Any) -> FakeContext:
         if self._launch_error == 'closed':
             raise TargetClosedError('Target page, context or browser has been closed')
+        if self._launch_error == 'not-installed':
+            raise FakePWError(
+                "Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome\n"
+                'Run "playwright install chrome"'
+            )
         if self._launch_error:
             raise FakePWError('profile is locked')
         return FakeContext(self._page)

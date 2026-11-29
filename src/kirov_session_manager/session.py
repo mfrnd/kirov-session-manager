@@ -72,14 +72,14 @@ Local data (dedicated Chrome profile, refresh-expiry state) lives under
 Kiro CLI data store), KIRO_IDE_TOKEN_FILE / KIRO_IDE_PROFILE_FILE / KIRO_IDE_APP_DIR
 (the Kiro IDE store), KIRO_REFRESH_PROFILE (point the dedicated profile dir elsewhere),
 KIRO_REGION, KIRO_START_URL (used to self-heal after logout), KIRO_STATE
-(refresh-expiry sidecar file), KIRO_REFRESH_TTL_HOURS (the org's IdC session
-duration, default 8), KIRO_PROFILE_ARN (pin the Q Developer profile). OAuth scopes
-are not configurable: each Kiro app registers a fixed set (stores.CLI_SCOPES /
-IDE_SCOPES). Each setting has a matching CLI flag that wins over the env var
-(CLI > env > default): the data / SSO-instance settings are global and precede the
-subcommand (--cli-db, --ide-token-file, --ide-profile-file, --ide-app-dir, --state,
---refresh-profile, --region, --start-url), while --refresh-ttl-hours and
---profile-arn are renew-scoped (they only affect a renewal).
+(refresh-expiry sidecar file), KIRO_BROWSER (browser channel), KIRO_REFRESH_TTL_HOURS
+(the org's IdC session duration, default 8), KIRO_PROFILE_ARN (pin the Q Developer
+profile). OAuth scopes are not configurable: each Kiro app registers a fixed set
+(stores.CLI_SCOPES / IDE_SCOPES). Each setting has a matching CLI flag that wins over
+the env var (CLI > env > default): the data / SSO-instance settings are global and
+precede the subcommand (--cli-db, --ide-token-file, --ide-profile-file, --ide-app-dir,
+--state, --refresh-profile, --region, --start-url, --browser), while
+--refresh-ttl-hours and --profile-arn are renew-scoped (they only affect a renewal).
 Run with the Kiro CLI closed so it does not lock the sqlite auth store.
 At the default log level secrets are never logged (only fingerprints and lengths).
 `-v` is a debugging switch for authentication problems: at DEBUG, botocore logs full
@@ -118,11 +118,12 @@ from botocore import UNSIGNED
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import BotoCoreError, ClientError
 
-from kirov_session_manager.config import Config, parse_positive_float
+from kirov_session_manager.config import BROWSER_CHANNELS, Config, parse_positive_float
 from kirov_session_manager.exceptions import (
     ApplicationError,
     ApprovalTimeoutError,
     BrowserClosedError,
+    BrowserNotInstalledError,
     ChromeLaunchError,
     ConfigurationError,
     DbWriteError,
@@ -613,7 +614,7 @@ def _launch(
     """
     return p.chromium.launch_persistent_context(
         user_data_dir=str(CONFIG.ded_profile),
-        channel='chrome',
+        channel=CONFIG.browser_channel,
         headless=headless,
         args=['--profile-directory=Default', '--no-first-run', '--no-default-browser-check'],
         # Keep Playwright's hermetic-test switches away from this profile: they
@@ -899,6 +900,23 @@ def _browser_closed(
     return 'has been closed' in text or 'target closed' in text or 'browser has disconnected' in text
 
 
+def _browser_not_installed(
+    err: BaseException,
+) -> bool:
+    """Whether a Playwright launch error means the selected browser is not installed.
+
+    Playwright reports a missing channel distinctively, e.g. "Chromium distribution
+    'chrome' is not found at .../chrome. Run \"playwright install chrome\"" (observed),
+    or "Executable doesn't exist at ...". Matched by that signature so it can be told
+    apart from a busy profile (`ChromeLaunchError`) and get its own advice.
+
+    :param err: The exception raised by the launch.
+    :return: ``True`` if the browser binary is absent.
+    """
+    text = str(err).lower()
+    return 'is not found at' in text or "executable doesn't exist" in text or 'playwright install' in text
+
+
 def _launch_profile(
     p: Playwright,
     headless: bool,
@@ -912,6 +930,7 @@ def _launch_profile(
     :param p: The active sync-Playwright driver.
     :param headless: Run the browser without a visible window.
     :raises BrowserClosedError: The browser went away during launch (user closed it).
+    :raises BrowserNotInstalledError: The selected browser channel is not installed.
     :raises ChromeLaunchError: The profile could not be launched (usually busy).
     :return: The launched persistent browser context.
     """
@@ -925,8 +944,14 @@ def _launch_profile(
                 f'the dedicated browser closed while it was starting up: {e}\n'
                 f'Nothing is wrong with the profile -- just re-run the command and leave the window open.'
             ) from e
+        if _browser_not_installed(e):
+            raise BrowserNotInstalledError(
+                f"the selected browser '{CONFIG.browser_channel}' is not installed, so the dedicated "
+                f'profile could not launch: {e}\n'
+                f'Install that browser, or choose another with --browser / KIRO_BROWSER (e.g. chrome, msedge).'
+            ) from e
         raise ChromeLaunchError(
-            f'could not launch the dedicated Chrome profile: {e}\n'
+            f"could not launch the dedicated browser profile ('{CONFIG.browser_channel}'): {e}\n"
             f'If a dedicated browser is already open (a dedicated renewal, the Playwright MCP), '
             f'close it and retry.'
         ) from e
@@ -2061,6 +2086,16 @@ def parse_args(
     )
     ap.add_argument('--region', metavar='REGION', help='SSO-OIDC region; self-heal fallback (env KIRO_REGION).')
     ap.add_argument('--start-url', metavar='URL', help='IdC start URL; self-heal fallback (env KIRO_START_URL).')
+    ap.add_argument(
+        '--browser',
+        metavar='CHANNEL',
+        choices=list(BROWSER_CHANNELS),
+        help=(
+            'Playwright browser channel for the dedicated profile (default: chrome). On Linux, '
+            'msedge integrates with the Microsoft identity broker for Entra Conditional Access '
+            '(env KIRO_BROWSER, same choices).'
+        ),
+    )
     # Store selection is opt-OUT: by default every known store is acted on. --no-cli
     # and --no-ide each drop one; they are mutually exclusive because dropping both
     # would leave nothing to do. Global (honoured by every subcommand), so they
@@ -2856,6 +2891,8 @@ def _apply_cli_overrides(
         CONFIG.ide_profile_file = args.ide_profile_file
     if getattr(args, 'ide_app_dir', None) is not None:
         CONFIG.ide_app_dir = args.ide_app_dir
+    if getattr(args, 'browser', None) is not None:
+        CONFIG.browser_channel = args.browser
     if getattr(args, 'refresh_ttl_hours', None) is not None:
         CONFIG.refresh_ttl_hours = args.refresh_ttl_hours
     if getattr(args, 'profile_arn', None) is not None:

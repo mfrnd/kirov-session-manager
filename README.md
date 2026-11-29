@@ -52,8 +52,12 @@ sequential, so the two never contend for the browser.
 - **Python 3.12 or newer** (installed below).
 - **[uv](https://docs.astral.sh/uv/)** — the Python/dependency manager this project
   uses. It can also install Python.
-- **Google Chrome** — the consent is driven through the installed Chrome
-  (`channel="chrome"`); no separate browser download is needed.
+- **A supported browser** — the consent is driven through an installed browser via
+  Playwright (`--browser` / `KIRO_BROWSER`, default `chrome`). No separate browser
+  download is needed. On a managed Windows device Chrome carries the device's
+  compliance token via the Microsoft SSO extension; on Linux that role falls to
+  **Microsoft Edge** (`--browser msedge`) — see [SSO on Linux / WSL](#sso-on-linux--wsl).
+  If the chosen browser is not installed the tool says so and names the remedy.
 - **Kiro CLI** and/or **Kiro IDE** — the app whose session is being kept alive.
 
 ## Installation
@@ -263,10 +267,12 @@ and need no setting of their own. The IDE keeps its profile elsewhere
 userData dir is only used to detect that it is installed (`--ide-app-dir` /
 `KIRO_IDE_APP_DIR`). OAuth scopes are not configurable: each Kiro app registers a fixed
 set (the IDE's is wider), and the tool uses that app's set whenever it has to register
-a client itself. Malformed values are rejected up front rather than failing mid-run: a
-bad flag (a non-positive `--schedule` or TTL) exits `2` with a usage error, and a bad
-`KIRO_*` value exits `15`. An existing IDE login needs no `--start-url`: the start URL
-is read from the IDE's `kiro-connection.json`.
+a client itself. The browser used for consent is set with `--browser` / `KIRO_BROWSER`
+(default `chrome`; `msedge` for Entra Conditional Access on Linux). Both accept the same
+channel list. Malformed values are rejected up front rather than failing mid-run: a bad
+flag (a non-positive `--schedule` or TTL, an unknown channel) exits `2` with a usage
+error, and a bad `KIRO_*` value exits `15`. An existing IDE login needs no
+`--start-url`: the start URL is read from the IDE's `kiro-connection.json`.
 
 **Logging and secrets.** At the default level no secret is ever logged, only
 fingerprints. `-v` is meant for debugging authentication problems and deliberately
@@ -289,6 +295,33 @@ old tool directory is not picked up automatically. Point `KIRO_REFRESH_PROFILE` 
 `KIRO_STATE` at the old locations, or run `setup` once to create a new profile.
 
 The Kiro CLI auth database path and schema are unchanged.
+
+## SSO on Linux / WSL
+
+The tool itself is cross-platform: it resolves the per-OS store locations, reads and
+writes them, and makes the SSO-OIDC calls the same way on Linux as on Windows (the
+full test suite passes under WSL). What is **not** portable is the hands-off browser
+consent:
+
+- The dedicated profile needs a real browser in that environment (`--browser`, default
+  `chrome`). A stock WSL distro has none, so a renewal there stops with `the selected
+  browser 'chrome' is not installed` (exit `16`).
+- More fundamentally, the silent login relies on the device presenting its **Primary
+  Refresh Token** to Entra, which on Windows comes from the Microsoft SSO browser
+  extension on the *managed Windows device*. A browser running **inside WSL** is a
+  separate Linux environment that cannot present the Windows host's PRT, so an
+  interactive attempt there typically ends on the Conditional Access "compliant
+  device" block page (AADSTS 53000 / 53001), which the tool reports as `BLOCKED`.
+
+So renewals that need a fresh browser authorization belong on the managed **Windows**
+host (or a Linux box that is itself Entra-joined and compliant). On such a Linux
+device the PRT is held by the **Microsoft Identity Broker** (a D-Bus service installed
+with Intune/Edge enrollment), and the browser that presents it is **Microsoft Edge** —
+so point the tool at it with `--browser msedge` (Chrome on Linux has no broker
+integration out of the box). From WSL, only the no-browser refresh-token grant can
+work, and only when a valid refresh token already exists in that store. Note that the
+WSL and Windows CLI stores are **separate** (`~/.local/share/kiro-cli` vs
+`%LOCALAPPDATA%\Kiro-Cli`), so a renewal on one does not refresh the other.
 
 ## Development
 

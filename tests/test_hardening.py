@@ -143,6 +143,12 @@ def test_ide_registers_its_wider_fixed_scope_set() -> None:
     assert set(stores.CLI_SCOPES) < set(stores.IDE_SCOPES)
 
 
+def test_env_browser_must_be_a_known_channel() -> None:
+    assert Config.from_env(env={'KIRO_BROWSER': 'msedge'}).browser_channel == 'msedge'
+    with pytest.raises(ConfigurationError):
+        Config.from_env(env={'KIRO_BROWSER': 'netscape'})
+
+
 def test_load_config_exits_cleanly_on_a_bad_environment(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
