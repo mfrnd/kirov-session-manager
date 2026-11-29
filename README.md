@@ -309,6 +309,14 @@ PKCE and browser flows it runs — `[ksm]` marks the shared engine (scheduler, `
 the dedicated profile's preflight), and a library name such as `[botocore]` marks
 third-party output (only seen with `-v`).
 
+On an interactive terminal the level and the tag are colored, using only bright
+colors that stay readable on the black background of the default Windows consoles:
+`[cli]` bright cyan, `[ide]` bright magenta, `[ksm]` bright green, warnings yellow,
+errors red; library tags and DEBUG lines keep the terminal's default color. Pipes,
+files and log collectors get plain text. `--color=auto|always|never` controls it
+(default `auto`); `always` forces color, e.g. for `ksm renew --color=always | less -R`.
+The standard [`NO_COLOR`](https://no-color.org) environment variable turns `auto` off.
+
 The full list of variables, flags, and defaults is in
 [ARCHITECTURE.md](ARCHITECTURE.md#51-configuration-env-vars--cli-overrides).
 

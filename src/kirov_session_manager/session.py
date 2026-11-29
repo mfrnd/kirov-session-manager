@@ -139,6 +139,7 @@ from kirov_session_manager.exceptions import (
     VerificationError,
 )
 from kirov_session_manager.misc import (
+    COLOR_MODES,
     atomic_write_json,
     configure_logging,
     log_expected_failure,
@@ -2071,7 +2072,8 @@ def parse_args(
     :param argv: Argument list to parse; ``None`` uses ``sys.argv[1:]``.
     :return: The parsed namespace (``command``, ``verbose``, and per-subcommand flags).
     """
-    # `default=SUPPRESS` so a subcommand's -v doesn't overwrite a top-level -v with False.
+    # `default=SUPPRESS` so a subcommand's -v / --color doesn't overwrite a top-level
+    # one with its default: like -v, --color works before or after the subcommand.
     common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     common.add_argument(
         '-v',
@@ -2079,6 +2081,12 @@ def parse_args(
         action='store_true',
         default=argparse.SUPPRESS,
         help='Enable DEBUG-level logging.',
+    )
+    common.add_argument(
+        '--color',
+        choices=COLOR_MODES,
+        default=argparse.SUPPRESS,
+        help='Color the log: auto, always or never (see the top-level --color).',
     )
 
     ap = argparse.ArgumentParser(
@@ -2090,6 +2098,15 @@ def parse_args(
         '--verbose',
         action='store_true',
         help='Enable DEBUG-level logging.',
+    )
+    ap.add_argument(
+        '--color',
+        choices=COLOR_MODES,
+        default='auto',
+        help=(
+            'Color the log: auto (default; only on an interactive terminal, and not when '
+            'NO_COLOR is set), always (e.g. for `less -R`; wins over NO_COLOR) or never.'
+        ),
     )
     # --- Global config overrides: one per KIRO_* env var, CLI winning over env
     # (see _apply_cli_overrides). These identify the system the tool operates on --
@@ -2967,7 +2984,7 @@ def main() -> int:
     """
     args = parse_args()
     _apply_cli_overrides(args)  # CLI wins over the KIRO_* env vars (which won over defaults)
-    configure_logging(args.verbose)
+    configure_logging(args.verbose, color=getattr(args, 'color', 'auto'))
     # Before anything spawns Playwright: a terminal-injected Node debugger makes the
     # driver hang on exit (see _detach_node_debugger).
     _detach_node_debugger()

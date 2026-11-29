@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import socket
+import sys
 import tempfile
 import urllib.parse
 from pathlib import Path
@@ -89,14 +90,22 @@ class ScopeFilter(logging.Filter):
         return True
 
 
+#: The ``--color`` choices: ``auto`` colors only an interactive terminal that can show
+#: it (and honours ``NO_COLOR`` / ``TERM=dumb``), ``always`` forces color (e.g. for
+#: ``less -R``), ``never`` turns it off. The common GNU/git/ripgrep spelling.
+COLOR_MODES = ('auto', 'always', 'never')
+
+
 def configure_logging(
     verbose: bool,
+    color: str = 'auto',
 ) -> None:
     """Initialize root logging for the CLI.
 
     Every line carries a scope tag (`ScopeFilter`): ``[cli]`` / ``[ide]`` for the store
     whose pass emitted it, ``[ksm]`` for the shared engine, or the library name for
-    third-party output.
+    third-party output. The level and the tag are colored (`ColorFormatter`) as
+    `use_color` decides for the ``--color`` mode.
 
     ``-v`` is a deliberate **debugging** switch for authentication problems: at DEBUG,
     botocore logs complete request parameters and response bodies, which include
@@ -106,11 +115,128 @@ def configure_logging(
     fingerprints and lengths).
 
     :param verbose: Enable DEBUG-level logging (from ``-v``); INFO otherwise.
+    :param color: One of `COLOR_MODES` (from ``--color``).
     """
-    handler = logging.StreamHandler()
+    handler = logging.StreamHandler()  # stderr
     handler.addFilter(ScopeFilter())
-    handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT))
+    formatter_cls = ColorFormatter if use_color(color, handler.stream) else logging.Formatter
+    handler.setFormatter(formatter_cls(LOG_FORMAT, datefmt=LOG_DATEFMT))
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=[handler])
+
+
+def use_color(
+    mode: str,
+    stream: object,
+) -> bool:
+    """Whether to color output to `stream` in the given ``--color`` mode.
+
+    ``never`` never colors; ``auto`` asks `stream_supports_color`. ``always`` colors
+    whatever the stream -- an explicit request wins over ``NO_COLOR``, the convention
+    git and ripgrep follow -- and still enables the Windows console's ANSI processing
+    first, so a console shows color rather than raw escape codes when it can.
+
+    :param mode: One of `COLOR_MODES`.
+    :param stream: The output stream (normally ``sys.stderr``).
+    :return: ``True`` if color should be used.
+    :raises ValueError: `mode` is not one of `COLOR_MODES`.
+    """
+    if mode == 'never':
+        return False
+    if mode == 'always':
+        _enable_windows_ansi()  # best effort: a pipe has no console to switch
+        return True
+    if mode == 'auto':
+        return stream_supports_color(stream)
+    raise ValueError(f'unknown color mode {mode!r} (expected one of {", ".join(COLOR_MODES)})')
+
+
+#: SGR sequences for the colored console. Deliberately few: the level and the scope
+#: tag are colored, the message itself stays plain so it reads (and copies) cleanly.
+#: Only the BRIGHT variants are used: the default Windows consoles (conhost, Windows
+#: Terminal, PowerShell) have a black background, on which the normal blue / magenta
+#: and "dim" are close to unreadable. Lines that need no emphasis (DEBUG, third-party
+#: tags) keep the terminal's default foreground, which is readable on any background.
+_RESET = '\x1b[0m'
+_LEVEL_COLORS = {
+    logging.WARNING: '\x1b[93m',  # bright yellow
+    logging.ERROR: '\x1b[91m',  # bright red
+    logging.CRITICAL: '\x1b[1;91m',  # bold bright red
+}
+#: One color per scope, so a CLI pass and an IDE pass stand apart at a glance.
+_SCOPE_COLORS = {
+    'cli': '\x1b[96m',  # bright cyan
+    'ide': '\x1b[95m',  # bright magenta
+    ENGINE_SCOPE: '\x1b[92m',  # bright green
+}
+#: Width the level name is padded to, matching ``%(levelname)-7s`` in `LOG_FORMAT`.
+_LEVEL_WIDTH = 7
+
+
+class ColorFormatter(logging.Formatter):
+    """`LOG_FORMAT` with the level name and the scope tag colored (ANSI SGR).
+
+    Padding is applied before the color codes are added, so colored and plain lines
+    line up identically. The record is copied, never modified: other handlers see the
+    plain values.
+    """
+
+    def format(
+        self,
+        record: logging.LogRecord,
+    ) -> str:
+        """:return: The formatted line with ANSI color around the level and the scope."""
+        colored = logging.makeLogRecord(record.__dict__)
+        level_color = _LEVEL_COLORS.get(record.levelno)
+        if level_color:
+            colored.levelname = f'{level_color}{record.levelname:<{_LEVEL_WIDTH}}{_RESET}'
+        scope = str(getattr(record, 'scope', ENGINE_SCOPE))
+        scope_color = _SCOPE_COLORS.get(scope)  # third-party libraries: default foreground
+        colored.scope = f'{scope_color}{scope}{_RESET}' if scope_color else scope
+        return super().format(colored)
+
+
+def stream_supports_color(
+    stream: object,
+) -> bool:
+    """Whether ANSI color should be written to `stream`.
+
+    Only an interactive terminal qualifies -- never a pipe, a file or a log collector.
+    The ``NO_COLOR`` convention (https://no-color.org: any non-empty value) and
+    ``TERM=dumb`` switch it off. On Windows the console's ANSI processing is enabled
+    on the way; a console that refuses gets no color rather than raw escape codes.
+
+    :param stream: The output stream (normally ``sys.stderr``).
+    :return: ``True`` if color may be used.
+    """
+    isatty = getattr(stream, 'isatty', None)
+    if not callable(isatty) or not isatty():
+        return False
+    if os.environ.get('NO_COLOR') or os.environ.get('TERM') == 'dumb':
+        return False
+    return _enable_windows_ansi()
+
+
+def _enable_windows_ansi() -> bool:
+    """Turn on ANSI escape processing for the Windows console behind stderr.
+
+    Windows Terminal has it on already; the classic console host needs
+    ``ENABLE_VIRTUAL_TERMINAL_PROCESSING`` set explicitly. A no-op elsewhere (the
+    ``sys.platform`` guard also keeps mypy from checking ``ctypes.windll`` off Windows).
+
+    :return: ``True`` if escape sequences will be rendered.
+    """
+    if sys.platform != 'win32':
+        return True
+    import ctypes  # noqa: PLC0415 -- Windows-only console API
+    from ctypes import wintypes  # noqa: PLC0415
+
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.GetStdHandle(-12)  # STD_ERROR_HANDLE
+    mode = wintypes.DWORD()
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        return False
+    enable_vt = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    return bool(mode.value & enable_vt or kernel32.SetConsoleMode(handle, mode.value | enable_vt))
 
 
 def log_expected_failure(

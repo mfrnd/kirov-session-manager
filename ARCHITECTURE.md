@@ -533,6 +533,21 @@ variables do not flow into plain threads; the one worker thread (the PKCE loopba
 server) does not log, and a future one that does must start via
 `contextvars.copy_context().run`.
 
+**Color.** On an interactive terminal `misc.ColorFormatter` colors the level and the
+scope tag (the message stays plain so it reads and copies cleanly); it pads before
+adding escape codes, so colored and plain lines align identically. The palette uses
+only the bright foregrounds (SGR 90–97): the default Windows consoles have a black
+background, on which the normal blue / magenta and "dim" are close to unreadable, and
+lines that need no emphasis (DEBUG, third‑party tags) keep the default foreground
+instead of being dimmed. A test pins that rule.
+`misc.use_color` applies the `--color` mode: `never` is off, `always` is on whatever
+the stream (an explicit request wins over `NO_COLOR`, as in git and ripgrep), and
+`auto` — the default — asks `misc.stream_supports_color`: only a TTY qualifies — never
+a pipe, file or log collector — and `NO_COLOR` (any non‑empty value, per no‑color.org)
+or `TERM=dumb` switch it off. On Windows it enables the console's
+`ENABLE_VIRTUAL_TERMINAL_PROCESSING` first; a console that refuses gets plain text
+rather than raw escape codes.
+
 ### 4.1 Grounded consent selectors
 
 The IdC pages are **localized** — this instance renders **German** inside a
@@ -744,6 +759,7 @@ The remaining two only affect a renewal (nothing else reads them), so they are
 | `KIRO_REGION` | `--region` (global) | Region (self‑heal fallback) | *(required when absent from the store)* |
 | `KIRO_START_URL` | `--start-url` (global) | IdC start URL (self‑heal fallback) | *(required when absent from the store)* |
 | `KIRO_BROWSER` | `--browser` (global) | Playwright browser channel for the dedicated profile (chrome / msedge / …); msedge is the PRT‑capable browser on Linux | `chrome` |
+| `NO_COLOR` | `--color=auto\|always\|never` (global or after the subcommand) | Color the log. `auto` colors only an interactive terminal and is turned off by `NO_COLOR` (any non‑empty value, per no‑color.org); `always` forces color and wins over `NO_COLOR`; `never` disables it | `auto` |
 | `KIRO_REFRESH_TTL_HOURS` | `--refresh-ttl-hours` (renew) | The org's IdC session duration — the refresh token's lifetime from mint | `8` |
 | `KIRO_PROFILE_ARN` | `--profile-arn` (renew) | Pin the Q Developer profile by ARN or profile name. It wins in every selected store: a store holding a different profile is switched (one warning per store: restart a running CLI/IDE). Applied on every cycle, including skipped ones. Empty → keep a stored profile, else the sole one, or the first with a warning | *(empty)* |
 
