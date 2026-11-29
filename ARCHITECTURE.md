@@ -5,6 +5,15 @@ minting a **fresh refresh token** and writing it into Kiro's local auth store,
 approving the required browser consent **hands‑off** through a dedicated Chrome
 profile.
 
+It renews one or more **auth stores**, selected with the mutually-exclusive `--no-cli`
+/ `--no-ide` flags (default: every installed store): the **Kiro CLI** store (`cli`) and
+the **Kiro IDE** store (`ide`). Both hold the same kind of IAM Identity Center session
+against the same IdP; only the on‑disk layout differs, so a single renewal engine
+drives them through an `AuthStore` abstraction (see §4.2). The renewal flows, the
+dedicated Chrome profile and the consent automation are identical for every store.
+
+Store locations are resolved **per‑OS** (Windows and Linux/WSL); see §2 and §4.2.
+
 The code is split across `src/kirov_session_manager/`: `session.py` (the renewal
 engine, flows, CLI), `stores.py` (the `AuthStore` backends), `config.py`, `misc.py`
 and `exceptions.py`.
@@ -95,7 +104,7 @@ to disk, the live session picks it up on its next refresh — no restart needed.
 by forcing an in‑session refresh while the process's in‑memory refresh token was
 garbage; the refresh still succeeded and Kiro wrote a refreshed token back to disk.)
 
-### 2.1 Where the Kiro IDE stores auth
+### 2.1 Where the Kiro IDE stores auth (`--no-cli`)
 
 The Kiro IDE (a VS Code / Electron fork) does **not** use the CLI's SQLite store. It
 keeps the same kind of IdC session in the **standard AWS SSO token cache** — plaintext
@@ -388,8 +397,8 @@ and throttling are transient, other API rejections answer the same on every retr
 (`-v` before or after; global config flags before the subcommand, §5.1), and
 `_apply_cli_overrides` overlays those flags onto `CONFIG` (CLI > env > default). `_renew_cycle` is the renewal body (check‑expiry gate on the
 refresh token → device vs PKCE branch → write → verify → record), run against a
-`StoreSession`; `run_once` opens the CLI store and runs `_renew_cycle` against it.
-`cmd_setup` / `cmd_renew` / `cmd_status` are the handlers —
+`StoreSession`; `run_once` opens each selected store (via `_select_stores`, §4.2) and
+runs `_renew_cycle` for each. `cmd_setup` / `cmd_renew` / `cmd_status` are the handlers —
 `cmd_renew` optionally loops every `--schedule` minutes, quick‑retrying *retryable*
 failures (a near‑expiry token can't wait a whole interval) up to `max_quick_retries`
 before exiting with the error's `code`; it probes the profile once via
@@ -514,6 +523,14 @@ set (`default_scopes`: `CLI_SCOPES` for the CLI, the wider `IDE_SCOPES` for the 
 because scopes are a property of the app's client registration, not of the org, the
 user or the token (see §5.1).
 
+`session._select_stores` builds the stores to act on (default both; `--no-cli` /
+`--no-ide` drop one, mutually exclusive). `run_once` and `status` first check each
+store's `installed()` (the CLI's store dir; the IDE's userData dir `ide_app_dir`, since
+its token under `~/.aws` is shared with the AWS CLI) and log one line per tool,
+skipping those not installed — so the default "both" is safe on a machine with only one
+of them. The dedicated Chrome profile and SSO login are shared, so `setup` is
+store‑neutral.
+
 **Cross‑platform.** `config.py` resolves every default from `sys.platform`: the CLI
 store under `%LOCALAPPDATA%\Kiro-Cli` (Windows) or `~/.local/share/kiro-cli` (Linux),
 the IDE userData under `%APPDATA%\Kiro` or `~/.config/Kiro`, this tool's own data under
@@ -521,6 +538,15 @@ the IDE userData under `%APPDATA%\Kiro` or `~/.config/Kiro`, this tool's own dat
 both. The one Windows‑only path (the `winreg` force‑install lookup) is guarded by
 `sys.platform` so it is a no‑op — and type‑checks — off Windows. The full gate suite
 passes on Windows and under WSL (Ubuntu).
+
+**Browser exclusion.** Multi‑store runs are **sequential** — `run_once`'s loop opens
+the dedicated profile, runs one store's flow, and tears the context down before the
+next store starts, so only one browser is ever live and the stores cannot collide
+(the second simply reuses the SSO cookies the first left behind). A failing store
+does not stop the next one (see §6). Across *processes*
+(a second run, or the Playwright MCP) the profile's single `--user-data-dir` is locked
+by Chrome; a losing launch is caught in `_launch_profile` and reported as a retryable
+`ChromeLaunchError` rather than corrupting the profile, so no explicit mutex is needed.
 
 ---
 
@@ -538,14 +564,15 @@ passes on Windows and under WSL (Ubuntu).
 Run with `uv` so the venv/deps resolve automatically:
 
 ```console
-uv run kirov-session-manager renew                     # hands-off refresh (headless) -- the normal entry point
+uv run kirov-session-manager renew                     # hands-off refresh of every installed store (headless) -- the normal entry point
+uv run kirov-session-manager --no-ide renew            # the Kiro CLI only (--no-cli for the IDE only)
 uv run kirov-session-manager renew --headed            # watch the browser
 uv run kirov-session-manager renew --check-expiry 30   # browser renewal only if <30 min REFRESH-token life remains
 uv run kirov-session-manager renew --schedule 15 --check-expiry 60   # daemon: poll every 15 min (< the 60-min window; see 8)
 uv run kirov-session-manager setup                     # ONLY when renew says a human is needed (it bootstraps itself otherwise)
 uv run kirov-session-manager setup --manual            # force the window: different account, or a policy the PRT can't satisfy
 uv run kirov-session-manager setup --reset             # wipe the dedicated profile first, set up from scratch
-uv run kirov-session-manager status                    # show current session/token status (read-only)
+uv run kirov-session-manager status                    # per-store session/token status (read-only)
 uv run kirov-session-manager -v renew                  # DEBUG logging for auth debugging -- logs secrets (see 7)
 uv run kirov-session-manager --cli-db D:\alt.sqlite3 status  # global override precedes the subcommand (see 5.1)
 ```
@@ -569,7 +596,8 @@ layer via `_apply_cli_overrides` (only flags actually given win — an omitted f
 never clobbers the env value). Every env var has a matching flag.
 
 The flags fall into two scopes. **Global** flags identify the system the tool
-operates on — data locations plus the SSO instance — and are honoured by every
+operates on — data locations, the SSO instance, and which store(s) to act on
+(`--no-cli` / `--no-ide`) — and are honoured by every
 subcommand, so they **precede the subcommand**: `kirov-session-manager --cli-db PATH renew`.
 The remaining two only affect a renewal (nothing else reads them), so they are
 **`renew`‑scoped**, alongside `--headed` / `--check-expiry` / `--schedule`:
@@ -577,6 +605,7 @@ The remaining two only affect a renewal (nothing else reads them), so they are
 
 | Env var | CLI flag (scope) | Meaning | Default |
 | -- | -- | -- | -- |
+| — | `--no-cli` / `--no-ide` (global, mutually exclusive) | Which stores to act on; default is every installed store, each flag drops one | both |
 | `KIRO_CLI_DB` | `--cli-db` (global) | Path to the Kiro **CLI**'s SQLite data store (`data.sqlite3`: the session token, the client registration and the Q Developer profile). Named for the store it belongs to, like `--no-cli` | `%LOCALAPPDATA%\Kiro-Cli\data.sqlite3` (Win) / `~/.local/share/kiro-cli/data.sqlite3` (Linux) |
 | `KIRO_IDE_TOKEN_FILE` | `--ide-token-file` (global) | Kiro **IDE** session token in the AWS SSO cache, the IDE counterpart of `--cli-db`. The client registration (`<clientIdHash>.json`) and `kiro-connection.json` are read and written next to it | `~/.aws/sso/cache/kiro-auth-token.json` |
 | `KIRO_IDE_PROFILE_FILE` | `--ide-profile-file` (global) | Kiro **IDE** Q Developer profile (kiroAgent `profile.json`) | `%APPDATA%\Kiro\…` (Win) / `~/.config/Kiro/…` (Linux) |
@@ -618,7 +647,7 @@ managers on the way up.
   (and `--manual` goes straight there); `--reset` wipes the profile first. The start
   URL falls back to the env default when the auth store doesn't exist yet (a machine
   that never ran `kiro-cli login`).
-- **`status`** → read the store (never written) and print login state, client,
+- **`status`** → for each selected store, read it (never written) and print login state, client,
   access-token expiry (+ minutes left), refresh-token SHA/length, scopes, whether the
   dedicated profile exists **and whether its SSO session is still live**
   (`_sso_session_line` → `probe_profile_session`, a few seconds of headless Chrome;
@@ -626,7 +655,8 @@ managers on the way up.
   reports "present" for a profile whose cookies died hours ago, which is precisely the
   state that makes every renewal fail, so `status` has to answer the liveness question
   too. The probe never fails the command: an unlaunchable profile is *reported*.
-- **`renew`** → `run_once()` once, or (with `--schedule M`) loop it every `M` minutes.
+- **`renew`** → `run_once()` once (renewing each selected store in turn), or (with
+  `--schedule M`) loop it every `M` minutes.
   The loop consults the error's `retryable` flag:
   - **Retryable** (transient — DB lock, browser hiccup, approval timeout, throttling):
     retry after `Config.retry_delay_seconds` — a near-expiry token can't wait a whole interval —
@@ -674,6 +704,14 @@ managers on the way up.
   6. **Verify**: re-read and assert the refresh token changed and the access expiry is in
      the future; else raise `VerificationError`. The DB connection is always closed by
      the store's `open()` context manager, however the cycle exits.
+
+  Across stores, `run_once` gives **every** installed store its turn. A failure in
+  one is remembered, the next store still runs, and the first failure is raised at the
+  end, so a locked CLI database cannot starve the IDE. The exception is a
+  *human‑recoverable* failure: the dedicated profile is shared, so the other stores
+  would fail identically, and the run stops at once. A run that could act on **no**
+  store (none installed, or every one unusable) exits `1` instead of reporting success.
+  A scheduler logs that and waits for the next interval.
 
 ---
 
@@ -748,7 +786,7 @@ override `retryable` per instance (marked *per-cause* below):
 | Code | Exception | Retryable | Meaning |
 | -- | -- | -- | -- |
 | `0` | — | — | success |
-| `1` | `StoreError` | per-cause | auth store missing (no) / read-locked (yes) / corrupt row (no) |
+| `1` | `StoreError` | per-cause | auth store missing (no) / read-locked (yes) / corrupt row (no); also returned when **no** selected store could be acted on |
 | `2` | `DeviceAuthError` | per-cause | `start-device-authorization` failed — network/throttling (yes) vs API rejection (no) |
 | `3` | `DbWriteError` | yes | sqlite write failed (Kiro briefly holds the lock) |
 | `4` | `VerificationError` | yes | post-write verification failed (possible concurrent write) |

@@ -1,14 +1,50 @@
 # KiroV Session Manager
 
-Keep a **Kiro CLI** IAM Identity Center (SSO-OIDC) session alive by minting a fresh
+Keep a **Kiro** IAM Identity Center (SSO-OIDC) session alive by minting a fresh
 refresh token hands-off, approving the browser consent through a dedicated Chrome
-profile.
+profile. Works for both the **Kiro CLI** and the **Kiro IDE** — by default it renews
+whichever of them is installed; exclude one with `--no-cli` / `--no-ide` (see
+[Targets](#targets)).
 
 Kiro's refresh token does **not** rotate, so a running session dies once that token
 hits the org's IdC session ceiling. This tool performs a fresh authorization
 (unattended, in a dedicated Chrome profile that keeps its own SSO login) and writes
 the new token straight into Kiro's auth store, so the session keeps going. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for the full design.
+
+## Targets
+
+The tool renews one or more **auth stores**. By default it acts on **both** known
+stores and simply skips whichever tool is not installed (logging one line per tool).
+Narrow it with the mutually-exclusive global flags `--no-cli` / `--no-ide`:
+
+| Store (`key`) | What it renews | Where it reads/writes |
+| -- | -- | -- |
+| `cli` | the **Kiro CLI** session | `%LOCALAPPDATA%\Kiro-Cli\data.sqlite3` (Windows) / `~/.local/share/kiro-cli/data.sqlite3` (Linux) — SQLite `auth_kv` / `state` |
+| `ide` | the **Kiro IDE** session | `~/.aws/sso/cache/kiro-auth-token.json` (+ its `<clientIdHash>.json` registration) and the kiroAgent `profile.json` |
+
+"Installed" is detected from each tool's user directory (the CLI store's dir; the IDE's
+userData dir, `%APPDATA%\Kiro` / `~/.config/Kiro`). A `renew` or `status` with neither
+flag reports both tools and acts only on the ones present:
+
+```powershell
+uv run kirov-session-manager renew            # renew every installed store (CLI and/or IDE)
+uv run kirov-session-manager --no-ide renew   # CLI only
+uv run kirov-session-manager --no-cli renew   # IDE only
+```
+
+The `ide` store renews an existing IDE login and can also establish one from scratch:
+given a start URL (`KIRO_START_URL` / `--start-url`) it registers a client the IDE's
+own way and writes the token, registration, and connection descriptor the IDE reads.
+Run renewals with the relevant Kiro app idle so it is not mid-refresh; it picks up the
+fresh token on its next access-token refresh (verified against a live IDE).
+
+Both stores share one IdC SSO session: they federate to the same Identity Center
+instance, so the single login held in the dedicated Chrome profile serves both — each
+just performs its own OIDC client authorization on top of it (no second browser
+login). Each keeps its **own** refresh token (different clients, and different
+scopes — the IDE registers a wider set), tracked independently. Multi-store runs are
+sequential, so the two never contend for the browser.
 
 ## Requirements
 
@@ -18,7 +54,7 @@ the new token straight into Kiro's auth store, so the session keeps going. See
   uses. It can also install Python.
 - **Google Chrome** — the consent is driven through the installed Chrome
   (`channel="chrome"`); no separate browser download is needed.
-- **Kiro CLI** — the thing whose session is being kept alive.
+- **Kiro CLI** and/or **Kiro IDE** — the app whose session is being kept alive.
 
 ## Installation
 
@@ -156,15 +192,17 @@ PRT (details in `ARCHITECTURE.md` §3.3).
 
 ## Usage
 
-Run these with the **Kiro CLI closed** so it does not hold a lock on the SQLite auth
-store.
+Run these with the relevant Kiro app **idle** (and, for the CLI, **closed** so it does
+not hold a lock on the SQLite auth store).
 
 ```powershell
-uv run kirov-session-manager renew                                  # hands-off refresh (headless)
+uv run kirov-session-manager renew                                  # hands-off refresh of every installed store (headless)
+uv run kirov-session-manager --no-ide renew                         # the Kiro CLI only
+uv run kirov-session-manager --no-cli renew                         # the Kiro IDE only
 uv run kirov-session-manager renew --headed                         # same, but show the browser
 uv run kirov-session-manager renew --check-expiry 30                # browser renewal only if <30 min refresh-token life remains
 uv run kirov-session-manager renew --schedule 15 --check-expiry 60  # daemon: poll every 15 min, renew when <60 min TTL
-uv run kirov-session-manager status                                 # session/token status + is the profile still logged in?
+uv run kirov-session-manager status                                 # per-store session/token status + profile SSO liveness
 uv run kirov-session-manager status --no-probe                      # same, but skip the (few-second) browser liveness check
 uv run kirov-session-manager -v renew                               # DEBUG logging for auth debugging -- the output contains secrets
 ```
@@ -214,10 +252,20 @@ uv run kirov-session-manager --cli-db D:\alt\data.sqlite3 --region eu-central-1 
 uv run kirov-session-manager renew --profile-arn arn:aws:codewhisperer:eu-central-1:123:profile/ABC
 ```
 
-OAuth scopes are not configurable: the Kiro CLI registers a fixed set, and the tool
-uses it whenever it has to register a client itself. Malformed values are rejected up
-front rather than failing mid-run: a bad flag (a non-positive `--schedule` or TTL)
-exits `2` with a usage error, and a bad `KIRO_*` value exits `15`.
+Which stores to act on is chosen with the mutually-exclusive global flags `--no-cli` /
+`--no-ide` (default: both installed stores). The CLI store is one file, `--cli-db` /
+`KIRO_CLI_DB` (`data.sqlite3`). Its IDE counterpart is `--ide-token-file` /
+`KIRO_IDE_TOKEN_FILE` (`kiro-auth-token.json`). The IDE's client registration
+(`<clientIdHash>.json`) and `kiro-connection.json` are read and written next to that file
+and need no setting of their own. The IDE keeps its profile elsewhere
+(`--ide-profile-file` / `KIRO_IDE_PROFILE_FILE`, the kiroAgent `profile.json`), and its
+userData dir is only used to detect that it is installed (`--ide-app-dir` /
+`KIRO_IDE_APP_DIR`). OAuth scopes are not configurable: each Kiro app registers a fixed
+set (the IDE's is wider), and the tool uses that app's set whenever it has to register
+a client itself. Malformed values are rejected up front rather than failing mid-run: a
+bad flag (a non-positive `--schedule` or TTL) exits `2` with a usage error, and a bad
+`KIRO_*` value exits `15`. An existing IDE login needs no `--start-url`: the start URL
+is read from the IDE's `kiro-connection.json`.
 
 **Logging and secrets.** At the default level no secret is ever logged, only
 fingerprints. `-v` is meant for debugging authentication problems and deliberately

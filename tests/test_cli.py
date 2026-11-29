@@ -379,7 +379,7 @@ def test_scheduler_preflight_reports_expired_profile_but_still_starts(
     monkeypatch.undo()  # drop the autouse stub: this test is about the preflight
     monkeypatch.setattr(session, 'probe_profile_session', lambda *_a, **_k: 'LOGIN_REQUIRED')
     monkeypatch.setattr(session, 'attempt_silent_login', lambda *_a, **_k: 'LOGIN_REQUIRED')
-    monkeypatch.setattr(session, '_derive_start_url', lambda: 'https://start')
+    monkeypatch.setattr(session, '_derive_start_url', lambda *_a: 'https://start')
     monkeypatch.setattr(session, 'run_once', _raiser(KeyboardInterrupt()))
     with caplog.at_level(logging.ERROR), pytest.raises(KeyboardInterrupt):
         session.cmd_renew(_sched_args())
@@ -396,7 +396,7 @@ def test_scheduler_preflight_heals_a_dead_session_silently(
     monkeypatch.undo()
     monkeypatch.setattr(session, 'probe_profile_session', lambda *_a, **_k: 'LOGIN_REQUIRED')
     monkeypatch.setattr(session, 'attempt_silent_login', lambda *_a, **_k: 'LIVE')
-    monkeypatch.setattr(session, '_derive_start_url', lambda: 'https://start')
+    monkeypatch.setattr(session, '_derive_start_url', lambda *_a: 'https://start')
     monkeypatch.setattr(session, 'run_once', _raiser(KeyboardInterrupt()))
     with caplog.at_level(logging.INFO), pytest.raises(KeyboardInterrupt):
         session.cmd_renew(_sched_args())
@@ -411,7 +411,7 @@ def test_scheduler_preflight_reports_a_blocked_browser(
     """`setup` is not the remedy for Conditional Access, so it must not be the advice."""
     monkeypatch.undo()
     monkeypatch.setattr(session, 'probe_profile_session', lambda *_a, **_k: 'BLOCKED')
-    monkeypatch.setattr(session, '_derive_start_url', lambda: 'https://start')
+    monkeypatch.setattr(session, '_derive_start_url', lambda *_a: 'https://start')
     monkeypatch.setattr(session, 'run_once', _raiser(KeyboardInterrupt()))
     with caplog.at_level(logging.ERROR), pytest.raises(KeyboardInterrupt):
         session.cmd_renew(_sched_args())
@@ -425,7 +425,7 @@ def test_scheduler_preflight_survives_a_probe_failure(
 ) -> None:
     """A probe that cannot run must not stop the scheduler from starting."""
     monkeypatch.undo()
-    monkeypatch.setattr(session, '_derive_start_url', lambda: 'https://start')
+    monkeypatch.setattr(session, '_derive_start_url', lambda *_a: 'https://start')
     monkeypatch.setattr(session, 'probe_profile_session', _probe_raiser(ChromeLaunchError('profile busy')))
     monkeypatch.setattr(session, 'run_once', _raiser(KeyboardInterrupt()))
     with caplog.at_level(logging.WARNING), pytest.raises(KeyboardInterrupt):

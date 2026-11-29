@@ -1,15 +1,18 @@
 """Security / correctness hardening: owner-only atomic writes, input validation, the
-guarded profile wipe, the loopback callback, store-failure handling."""
+guarded profile wipe, the loopback callback, store-failure handling, multi-store runs."""
 
 import argparse
+import contextlib
 import http.client
 import http.server
 import json
 import os
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +26,7 @@ from kirov_session_manager.exceptions import (
     ApplicationError,
     ConfigurationError,
     DbWriteError,
+    ProfileNotReadyError,
     ProfileWipeError,
     StoreError,
     TokenError,
@@ -414,6 +418,35 @@ def test_ide_start_url_comes_from_the_connection_descriptor(tmp_path: Path) -> N
         assert sess.read_start_url() == 'https://org.awsapps.com/start'
 
 
+def test_derive_start_url_uses_the_ide_descriptor_when_the_cli_is_excluded(
+    kiro_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session.CONFIG, 'start_url', '')
+    ide_token = kiro_env.tmp / 'ide-cache' / 'kiro-auth-token.json'
+    monkeypatch.setattr(session.CONFIG, 'ide_token_file', ide_token)
+    misc.atomic_write_json(
+        ide_token.with_name(stores.IDE_CONNECTION_FILENAME), {'startUrl': 'https://ide.example/start'}
+    )
+    args = argparse.Namespace(no_cli=True, no_ide=False)
+    assert session._derive_start_url(args) == 'https://ide.example/start'
+    # with the CLI included, ITS token's start URL wins (it is listed first)
+    assert session._derive_start_url(argparse.Namespace()) == SAMPLE_TOKEN['start_url']
+
+
+def test_derive_start_url_survives_a_corrupt_cli_row(
+    kiro_env: SimpleNamespace,
+) -> None:
+    con = sqlite3.connect(kiro_env.db)
+    con.execute('UPDATE auth_kv SET value=? WHERE key=?', ('garbage', stores.TOKEN_KEY))
+    con.commit()
+    con.close()
+    assert session._derive_start_url() == 'https://example.awsapps.com/start/'  # falls back to CONFIG
+
+
+# --- renewal cycle input validation --------------------------------------------------
+
+
 @pytest.mark.parametrize(
     ('field', 'value'),
     [('start_url', 'http://insecure.example/start'), ('region', 'evil.com/#')],
@@ -475,3 +508,117 @@ def test_pkce_renewal_writes_registration_and_token_together(
 
 
 # --- multi-store runs ---------------------------------------------------------------
+
+
+class _NullSession(stores.StoreSession):
+    def read_token(self) -> dict[str, Any]:
+        return {}
+
+    def read_registration(self) -> dict[str, Any]:
+        return {}
+
+    def read_profile(self) -> dict[str, str] | None:
+        return None
+
+    def write_token(self, token: dict[str, Any]) -> None: ...
+
+    def write_registration(self, registration: dict[str, Any]) -> None: ...
+
+    def write_profile(self, profile: dict[str, str]) -> None: ...
+
+
+class _Store(stores.AuthStore):
+    def __init__(self, key: str, *, installed: bool = True) -> None:
+        self.key = key
+        self.app_label = key.upper()
+        self._installed = installed
+
+    @property
+    def location(self) -> str:
+        return self.key
+
+    @property
+    def install_dir(self) -> Path:
+        return Path(self.key)
+
+    def installed(self) -> bool:
+        return self._installed
+
+    @contextlib.contextmanager
+    def open(self, *, read_only: bool = False) -> Any:
+        yield _NullSession()
+
+
+def _run_once_with(
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: dict[str, Exception | None],
+    *,
+    installed: bool = True,
+) -> list[str]:
+    seen: list[str] = []
+    all_stores = [_Store(k, installed=installed) for k in outcomes]
+    monkeypatch.setattr(session, '_select_stores', lambda _a: all_stores)
+    keys = iter(outcomes)
+
+    def fake_cycle(_args: argparse.Namespace, _sess: stores.StoreSession) -> int:
+        key = next(keys)
+        seen.append(key)
+        if (err := outcomes[key]) is not None:
+            raise err
+        return 0
+
+    monkeypatch.setattr(session, '_renew_cycle', fake_cycle)
+    return seen
+
+
+def test_run_once_with_nothing_installed_is_not_a_silent_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    _run_once_with(monkeypatch, {'cli': None, 'ide': None}, installed=False)
+    assert session.run_once(argparse.Namespace()) == StoreError.code
+
+
+def test_run_once_tries_the_next_store_after_a_failure_then_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _run_once_with(monkeypatch, {'cli': TokenError('boom'), 'ide': None})
+    with pytest.raises(TokenError, match='boom'):
+        session.run_once(argparse.Namespace())
+    assert seen == ['cli', 'ide']  # the IDE was still renewed
+
+
+def test_run_once_retryable_store_error_does_not_starve_the_other_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _run_once_with(monkeypatch, {'cli': StoreError('locked', retryable=True), 'ide': None})
+    with pytest.raises(StoreError, match='locked'):
+        session.run_once(argparse.Namespace())
+    assert seen == ['cli', 'ide']
+
+
+def test_run_once_stops_at_once_when_the_shared_profile_needs_a_human(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _run_once_with(monkeypatch, {'cli': ProfileNotReadyError('run setup'), 'ide': None})
+    with pytest.raises(ProfileNotReadyError):
+        session.run_once(argparse.Namespace())
+    assert seen == ['cli']
+
+
+def test_run_once_one_unusable_store_does_not_fail_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _run_once_with(monkeypatch, {'cli': StoreError('missing db'), 'ide': None})
+    assert session.run_once(argparse.Namespace()) == 0
+    assert seen == ['cli', 'ide']
+
+
+def test_scheduler_survives_a_cycle_that_renewed_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    results: list[Callable[[], int]] = [lambda: 1]
+
+    def run_once(_a: argparse.Namespace) -> int:
+        if results:
+            return results.pop()()
+        raise KeyboardInterrupt
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(session, '_scheduler_preflight', lambda _a: None)
+    monkeypatch.setattr(session, 'run_once', run_once)
+    monkeypatch.setattr(time, 'sleep', sleeps.append)
+    with caplog.at_level('ERROR'), pytest.raises(KeyboardInterrupt):
+        session.cmd_renew(argparse.Namespace(schedule=2, check_expiry=None, headed=False))
+    assert 'renewed nothing' in caplog.text
+    assert sleeps == [120]  # waited the normal interval, no hot loop, no quick retries

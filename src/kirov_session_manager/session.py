@@ -148,15 +148,16 @@ from kirov_session_manager.misc import (
     validate_region,
 )
 from kirov_session_manager.stores import (
-    TOKEN_KEY,
+    AuthStore,
     KiroCliStore,
+    KiroIdeStore,
     StoreSession,
 )
 
 if TYPE_CHECKING:
     # Annotation-only imports: playwright stays a lazy runtime import (see do_setup
     # et al.) and botocore's client type is not needed at runtime.
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
     from mypy_boto3_sso_oidc.client import SSOOIDCClient
     from mypy_boto3_sso_oidc.type_defs import CreateTokenResponseTypeDef, StartDeviceAuthorizationResponseTypeDef
@@ -579,9 +580,9 @@ def open_store() -> Generator[tuple[sqlite3.Connection, dict[str, str]]]:
     """Open the CLI auth store, yielding the legacy ``(con, rows)`` pair.
 
     A thin compatibility wrapper over `KiroCliStore`: the renewal engine now talks to
-    stores through the `StoreSession` abstraction, but `load_rows` / `_derive_start_url`
-    and the status/store tests still want the raw connection plus an ``auth_kv``
-    snapshot. The store owns and closes the connection on the way out.
+    stores through the `StoreSession` abstraction, but `load_rows` and the store tests
+    still want the raw connection plus an ``auth_kv`` snapshot. The store owns and
+    closes the connection on the way out.
 
     :return: Context manager yielding ``(con, rows)`` -- the live writable connection
         and a snapshot of the ``auth_kv`` table.
@@ -2060,6 +2061,21 @@ def parse_args(
     )
     ap.add_argument('--region', metavar='REGION', help='SSO-OIDC region; self-heal fallback (env KIRO_REGION).')
     ap.add_argument('--start-url', metavar='URL', help='IdC start URL; self-heal fallback (env KIRO_START_URL).')
+    # Store selection is opt-OUT: by default every known store is acted on. --no-cli
+    # and --no-ide each drop one; they are mutually exclusive because dropping both
+    # would leave nothing to do. Global (honoured by every subcommand), so they
+    # precede the subcommand.
+    target_group = ap.add_mutually_exclusive_group()
+    target_group.add_argument(
+        '--no-cli',
+        action='store_true',
+        help='Skip the Kiro CLI store (act on the IDE only). Cannot be combined with --no-ide.',
+    )
+    target_group.add_argument(
+        '--no-ide',
+        action='store_true',
+        help='Skip the Kiro IDE store (act on the CLI only). Cannot be combined with --no-cli.',
+    )
     sub = ap.add_subparsers(
         dest='command',
         required=True,
@@ -2166,19 +2182,96 @@ def parse_args(
     return ap.parse_args(argv)
 
 
+#: Maps a store name to the backend that serves it.
+_STORE_FACTORIES: dict[str, Callable[[Config], AuthStore]] = {
+    'cli': KiroCliStore,
+    'ide': KiroIdeStore,
+}
+
+
+def _select_stores(
+    args: argparse.Namespace,
+) -> list[AuthStore]:
+    """Build the auth stores to act on: every store, minus any dropped by a --no-* flag.
+
+    Selection is opt-out -- the default is all stores (CLI and IDE). ``--no-cli`` /
+    ``--no-ide`` drop one each and are mutually exclusive (dropping both would select
+    nothing), which argparse enforces.
+
+    :param args: Parsed CLI namespace (``no_cli`` / ``no_ide``, either possibly absent).
+    :return: One `AuthStore` per selected store, CLI before IDE.
+    """
+    names: list[str] = []
+    if not getattr(args, 'no_cli', False):
+        names.append('cli')
+    if not getattr(args, 'no_ide', False):
+        names.append('ide')
+    return [_STORE_FACTORIES[name](CONFIG) for name in names]
+
+
 def run_once(
     args: argparse.Namespace,
 ) -> int:
-    """Perform one renewal cycle against the CLI auth store.
+    """Perform one renewal cycle against each selected auth store.
 
-    On error it raises ApplicationError so the caller (single run or scheduler
-    loop) can handle it.
+    Every installed store gets its turn: a failure in one is remembered and the next
+    store still runs, so a locked CLI database does not keep the IDE session from
+    being renewed. The first failure is raised once all stores have been tried. The
+    exception is a ``human_recoverable`` failure (the dedicated profile needs
+    `setup`, or the device is refused): that profile is shared, so the remaining
+    stores would fail identically and the run stops at once.
 
-    :param args: Parsed CLI namespace (``check_expiry``, ``headed``, ...).
-    :return: ``0`` on success or on a check-expiry skip.
+    :param args: Parsed CLI namespace (``no_cli`` / ``no_ide``, ``check_expiry``, ``headed``, ...).
+    :return: ``0`` once at least one selected store has been renewed (or skipped by the
+        check-expiry gate); ``1`` when no store could be acted on at all (none
+        installed, or every installed one unusable) -- silence there would read as
+        success to a scheduler or monitor.
+    :raises ApplicationError: The first failure of the run, after every store was tried.
     """
-    with KiroCliStore(CONFIG).open() as store:
-        return _renew_cycle(args, store)
+    targets = _select_stores(args)
+    processed = 0
+    first_error: ApplicationError | None = None
+    for store in targets:
+        if not _report_presence(store):
+            continue
+        try:
+            with store.open() as store_session:
+                _renew_cycle(args, store_session)
+            processed += 1
+        except StoreError as e:
+            if e.retryable:
+                first_error = first_error or e
+                log.warning('%s (%s): %s -- trying the remaining store(s)', store.app_label, store.key, e)
+                continue
+            # A present-but-unusable store (e.g. missing DB) is logged and skipped so
+            # the other selected stores still get their turn.
+            log_expected_failure('%s (%s): %s -- skipping', store.app_label, store.key, e)
+        except ApplicationError as e:
+            if e.human_recoverable:
+                raise  # the shared profile needs a human; every other store would fail the same way
+            first_error = first_error or e
+            log.warning('%s (%s) failed: %s -- trying the remaining store(s)', store.app_label, store.key, e)
+    if first_error is not None:
+        raise first_error
+    if processed == 0:
+        log.error('no Kiro store could be renewed: none of the selected stores is installed and usable.')
+        return StoreError.code
+    return 0
+
+
+def _report_presence(
+    store: AuthStore,
+) -> bool:
+    """Log whether `store`'s owning app is installed, as one line per tool.
+
+    :param store: The store to check.
+    :return: ``True`` if installed (caller should act on it); ``False`` to skip.
+    """
+    if store.installed():
+        log.info('%s (%s): installed; store at %s', store.app_label, store.key, store.location)
+        return True
+    log.info('%s (%s): not installed (%s not found) -- skipping', store.app_label, store.key, store.install_dir)
+    return False
 
 
 def _check_expiry_gate(
@@ -2423,25 +2516,28 @@ def _required_setting(
     )
 
 
-def _derive_start_url() -> str:
+def _derive_start_url(
+    args: argparse.Namespace | None = None,
+) -> str:
     """
-    :return: The start URL from the stored token row, else the env-overridable
-        default (also used when the auth store itself does not exist yet --
-        first-time setup on a machine that never ran `kiro-cli login`).
+    :param args: Parsed CLI namespace; its ``--no-cli`` / ``--no-ide`` choose which
+        stores are consulted (``None`` consults all).
+    :return: The start URL from the first selected store that records one (the CLI's
+        token row, or the IDE's ``kiro-connection.json``), else the env-overridable
+        default (also used when no store exists yet -- first-time setup on a machine
+        that never ran `kiro-cli login`). Stores are opened read-only.
     """
-    try:
-        rows = load_rows()
-    except StoreError as e:
-        log.debug('auth store not readable (%s); using the default start URL', e)
-        return _required_setting(
-            CONFIG.start_url,
-            'IAM Identity Center start URL',
-            '--start-url URL / KIRO_START_URL',
-        )
-    token = json.loads(rows[TOKEN_KEY]) if TOKEN_KEY in rows else {}
-    start_url: str = token.get('start_url') or CONFIG.start_url
+    for store in _select_stores(args or argparse.Namespace()):
+        try:
+            with store.open(read_only=True) as sess:
+                url = sess.read_token().get('start_url') or sess.read_start_url()
+        except StoreError as e:
+            log.debug('%s store not readable (%s); trying the next source', store.key, e)
+            continue
+        if url:
+            return str(url)
     return _required_setting(
-        start_url,
+        CONFIG.start_url,
         'IAM Identity Center start URL',
         '--start-url URL / KIRO_START_URL',
     )
@@ -2455,7 +2551,7 @@ def cmd_setup(
     :param args: Parsed CLI namespace (``reset``, ``manual``).
     :return: ``0`` on success.
     """
-    do_setup(_derive_start_url(), reset=args.reset, manual=args.manual)
+    do_setup(_derive_start_url(args), reset=args.reset, manual=args.manual)
     return 0
 
 
@@ -2473,7 +2569,7 @@ def _scheduler_preflight(
     :param args: Parsed CLI namespace (``headed``).
     """
     try:
-        verdict = _ensure_logged_in(_derive_start_url(), headless=not args.headed)
+        verdict = _ensure_logged_in(_derive_start_url(args), headless=not args.headed)
     except ApplicationError as e:
         log.warning('preflight: could not check the dedicated profile (%s); the first cycle will find out.', e)
         return
@@ -2537,8 +2633,12 @@ def cmd_renew(
     quick_retries = 0
     while True:
         try:
-            run_once(args)
-            # Success: reset the retry counter and wait the normal interval.
+            exit_code = run_once(args)
+            if exit_code:
+                # Nothing was renewable (no usable store); retrying in seconds cannot
+                # help, so say so loudly and wait for the normal interval.
+                log.error('this cycle renewed nothing (exit code %d); next cycle in %d min.', exit_code, args.schedule)
+            # Reset the retry counter and wait the normal interval.
             quick_retries = 0
             time.sleep(args.schedule * 60)
             continue
@@ -2611,7 +2711,7 @@ def _sso_session_line(
     if not _profile_established():
         return 'not set up yet -- the next `renew` logs in silently, or run `setup`'
     try:
-        verdict = probe_profile_session(_derive_start_url(), headless=True)
+        verdict = probe_profile_session(_derive_start_url(args), headless=True)
     except ApplicationError as e:
         return f'could not check ({e})'
     return _SSO_SESSION_LINES.get(verdict, 'unknown (the probe reached no verdict)')
@@ -2622,16 +2722,40 @@ def cmd_status(
 ) -> int:
     """`status` subcommand: print session/token state (read-only, no secrets).
 
-    :param args: Parsed CLI namespace (``no_probe``).
+    Prints a section per selected store (all stores by default; see --no-cli / --no-ide).
+
+    :param args: Parsed CLI namespace (``no_probe``, ``no_cli`` / ``no_ide``).
     :return: ``0`` (status is informational; missing rows are not an error).
     """
-    store = KiroCliStore(CONFIG)
-    with store.open(read_only=True) as sess:
-        token = sess.read_token()
-        reg = sess.read_registration()
-        profile = sess.read_profile()
+    for i, store in enumerate(_select_stores(args)):
+        if i:
+            log.info('')  # blank line between per-store sections
+        _status_one(args, store)
+    return 0
 
-    log.info('auth store   : %s', store.location)
+
+def _status_one(
+    args: argparse.Namespace,
+    store: AuthStore,
+) -> None:
+    """Print one store's session/token state (read-only, no secrets).
+
+    :param args: Parsed CLI namespace (``no_probe``).
+    :param store: The store to report on.
+    """
+    if not _report_presence(store):
+        return
+    try:
+        with store.open(read_only=True) as sess:
+            token = sess.read_token()
+            reg = sess.read_registration()
+            profile = sess.read_profile()
+            sess_start_url = sess.read_start_url()
+    except StoreError as e:
+        log.info('status       : store unavailable (%s)', e)
+        return
+
+    log.info('auth store   : %s (%s)', store.location, store.key)
     log.info(
         'dedicated dir: %s (%s)',
         CONFIG.ded_profile,
@@ -2641,7 +2765,7 @@ def cmd_status(
 
     if not token and not reg:
         log.info('status       : NOT logged in (no token/registration rows) -- run `setup` then `renew`.')
-        return 0
+        return
 
     if reg:
         cid = reg.get('client_id', '')
@@ -2664,7 +2788,11 @@ def cmd_status(
             except (ValueError, AttributeError, TypeError) as e:
                 log.debug('could not parse stored access-token expiry %r: %s', exp, e)
                 remaining = None
-        log.info('session      : start_url=%s  region=%s', token.get('start_url', '?'), token.get('region', '?'))
+        log.info(
+            'session      : start_url=%s  region=%s',
+            token.get('start_url') or sess_start_url or '?',
+            token.get('region', '?'),
+        )
         log.info(
             'access token : expires_at=%s (%s)',
             exp,
@@ -2684,14 +2812,13 @@ def cmd_status(
             log.info(
                 'refresh expiry: unknown (token not minted by this tool; next `renew --check-expiry` mints & tracks)'
             )
-        log.info('scopes       : %s', ','.join(token.get('scopes', [])))
+        log.info('scopes       : %s', ','.join(token.get('scopes', [])) or 'n/a (not recorded by this store)')
         if profile is not None:
             log.info('kiro profile : %s (%s)', profile.get('profile_name', '?'), profile.get('arn'))
         else:
-            log.info('kiro profile : NONE stored -- kiro-cli chat needs it; a `renew` establishes it')
+            log.info('kiro profile : NONE stored -- %s chat needs it; a `renew` establishes it', store.app_label)
     else:
         log.info('session      : (no token row)')
-    return 0
 
 
 COMMANDS = {

@@ -20,6 +20,7 @@ def test_cli_store_location_and_installed(
 ) -> None:
     store = stores.KiroCliStore(Config(cli_db=kiro_env.db))
     assert store.key == 'cli'
+    assert store.app_label == 'Kiro CLI'
     assert store.location == str(kiro_env.db)
     assert store.install_dir == kiro_env.db.parent
     assert store.installed() is True  # the db's parent dir exists
@@ -148,6 +149,7 @@ def test_ide_store_location_and_installed(
     cfg = _ide_config(tmp_path)
     store = stores.KiroIdeStore(cfg)
     assert store.key == 'ide'
+    assert store.app_label == 'Kiro IDE'
     assert store.location == str(cfg.ide_token_file)
     assert store.install_dir == cfg.ide_app_dir
     assert store.installed() is True

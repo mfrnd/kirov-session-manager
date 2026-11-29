@@ -177,6 +177,8 @@ class AuthStore(ABC):
 
     #: The store name and log label for this backend (e.g. ``'cli'`` / ``'ide'``).
     key: str
+    #: Human name of the app that owns this store, for presence logging (e.g. "Kiro CLI").
+    app_label: str
 
     @property
     @abstractmethod
@@ -334,6 +336,7 @@ class KiroCliStore(AuthStore):
     Windows, ``~/.local/share/kiro-cli/data.sqlite3`` on Linux)."""
 
     key = 'cli'
+    app_label = 'Kiro CLI'
 
     def __init__(
         self,
@@ -622,6 +625,7 @@ class KiroIdeStore(AuthStore):
     """The Kiro IDE's session in the AWS SSO token cache (``~/.aws/sso/cache/``)."""
 
     key = 'ide'
+    app_label = 'Kiro IDE'
 
     def __init__(
         self,

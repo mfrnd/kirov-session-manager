@@ -76,6 +76,12 @@ def kiro_env(
     monkeypatch.setattr(session.CONFIG, 'debug_shot', tmp_path / 'debug.png')
     monkeypatch.setattr(session.CONFIG, 'region', 'eu-central-1')
     monkeypatch.setattr(session.CONFIG, 'start_url', 'https://example.awsapps.com/start/')
+    # Keep the IDE store (selected by default now) pointed at absent tmp locations so
+    # default 'both' operations stay isolated: ide_app_dir is missing -> the IDE reads
+    # as "not installed" and is skipped, so CLI-focused tests stay single-store.
+    monkeypatch.setattr(session.CONFIG, 'ide_token_file', tmp_path / 'ide' / 'cache' / 'kiro-auth-token.json')
+    monkeypatch.setattr(session.CONFIG, 'ide_profile_file', tmp_path / 'ide' / 'profile.json')
+    monkeypatch.setattr(session.CONFIG, 'ide_app_dir', tmp_path / 'ide-app-absent')
     return SimpleNamespace(db=db, profile=profile, state=tmp_path / 'refresh-state.json', tmp=tmp_path)
 
 
