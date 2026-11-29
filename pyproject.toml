@@ -11,6 +11,7 @@ dependencies = [
 
 [project.scripts]
 kirov-session-manager = "kirov_session_manager.session:main"
+ksm = "kirov_session_manager.session:main"
 
 [build-system]
 requires = ["hatchling"]

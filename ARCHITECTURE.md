@@ -564,18 +564,20 @@ by Chrome; a losing launch is caught in `_launch_profile` and reported as a retr
 Run with `uv` so the venv/deps resolve automatically:
 
 ```console
-uv run kirov-session-manager renew                     # hands-off refresh of every installed store (headless) -- the normal entry point
-uv run kirov-session-manager --no-ide renew            # the Kiro CLI only (--no-cli for the IDE only)
-uv run kirov-session-manager renew --headed            # watch the browser
-uv run kirov-session-manager renew --check-expiry 30   # browser renewal only if <30 min REFRESH-token life remains
-uv run kirov-session-manager renew --schedule 15 --check-expiry 60   # daemon: poll every 15 min (< the 60-min window; see 8)
-uv run kirov-session-manager setup                     # ONLY when renew says a human is needed (it bootstraps itself otherwise)
-uv run kirov-session-manager setup --manual            # force the window: different account, or a policy the PRT can't satisfy
-uv run kirov-session-manager setup --reset             # wipe the dedicated profile first, set up from scratch
-uv run kirov-session-manager status                    # per-store session/token status (read-only)
-uv run kirov-session-manager -v renew                  # DEBUG logging for auth debugging -- logs secrets (see 7)
-uv run kirov-session-manager --cli-db D:\alt.sqlite3 status  # global override precedes the subcommand (see 5.1)
+uv run ksm renew                     # hands-off refresh of every installed store (headless) -- the normal entry point
+uv run ksm --no-ide renew            # the Kiro CLI only (--no-cli for the IDE only)
+uv run ksm renew --headed            # watch the browser
+uv run ksm renew --check-expiry 30   # browser renewal only if <30 min REFRESH-token life remains
+uv run ksm renew --schedule 15 --check-expiry 60   # daemon: poll every 15 min (< the 60-min window; see 8)
+uv run ksm setup                     # ONLY when renew says a human is needed (it bootstraps itself otherwise)
+uv run ksm setup --manual            # force the window: different account, or a policy the PRT can't satisfy
+uv run ksm setup --reset             # wipe the dedicated profile first, set up from scratch
+uv run ksm status                    # per-store session/token status (read-only)
+uv run ksm -v renew                  # DEBUG logging for auth debugging -- logs secrets (see 7)
+uv run ksm --cli-db D:\alt.sqlite3 status  # global override precedes the subcommand (see 5.1)
 ```
+
+(`ksm` is a short alias for `kirov-session-manager`; either name works.)
 
 `setup` is **not a prerequisite for `renew`**, and the split is deliberate rather than
 historical. `renew` bootstraps its own session — `_preflight_profile` →
@@ -598,7 +600,7 @@ never clobbers the env value). Every env var has a matching flag.
 The flags fall into two scopes. **Global** flags identify the system the tool
 operates on — data locations, the SSO instance, and which store(s) to act on
 (`--no-cli` / `--no-ide`) — and are honoured by every
-subcommand, so they **precede the subcommand**: `kirov-session-manager --cli-db PATH renew`.
+subcommand, so they **precede the subcommand**: `ksm --cli-db PATH renew`.
 The remaining two only affect a renewal (nothing else reads them), so they are
 **`renew`‑scoped**, alongside `--headed` / `--check-expiry` / `--schedule`:
 `kirov-session-manager renew --profile-arn ARN`.

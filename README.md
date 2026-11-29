@@ -28,9 +28,9 @@ userData dir, `%APPDATA%\Kiro` / `~/.config/Kiro`). A `renew` or `status` with n
 flag reports both tools and acts only on the ones present:
 
 ```powershell
-uv run kirov-session-manager renew            # renew every installed store (CLI and/or IDE)
-uv run kirov-session-manager --no-ide renew   # CLI only
-uv run kirov-session-manager --no-cli renew   # IDE only
+uv run ksm renew                 # renew every installed store (CLI and/or IDE)
+uv run ksm --no-ide renew        # CLI only
+uv run ksm --no-cli renew        # IDE only
 ```
 
 The `ide` store renews an existing IDE login and can also establish one from scratch:
@@ -106,10 +106,10 @@ This creates a local virtual environment (`.venv`) and installs the exact pinned
 dependencies from `uv.lock` (boto3, Playwright, and the dev tools). Because the tool
 uses the installed Google Chrome, `playwright install` is **not** needed.
 
-Verify the install:
+Verify the install (`ksm` is a short alias for `kirov-session-manager`; either works):
 
 ```powershell
-uv run kirov-session-manager --help
+uv run ksm --help
 ```
 
 ### 5. Configure the Identity Center instance
@@ -126,7 +126,7 @@ $env:KIRO_START_URL = 'https://your-alias.awsapps.com/start/'
 or as global flags before the subcommand:
 
 ```powershell
-uv run kirov-session-manager --region eu-central-1 `
+uv run ksm --region eu-central-1 `
   --start-url https://your-alias.awsapps.com/start/ renew
 ```
 
@@ -140,7 +140,7 @@ that alone — no credentials typed, no MFA prompt, no window to close.
 So the first command to run is just the real one:
 
 ```powershell
-uv run kirov-session-manager renew
+uv run ksm renew
 ```
 
 `renew` establishes the session itself when it needs to (it probes the profile first,
@@ -151,7 +151,7 @@ you do not need to run it first, and on this machine you may never need it at al
 When you do run it:
 
 ```powershell
-uv run kirov-session-manager setup
+uv run ksm setup
 ```
 
 prints `Setup complete -- no interaction was needed.` after a few seconds, even on a
@@ -193,18 +193,19 @@ PRT (details in `ARCHITECTURE.md` §3.3).
 ## Usage
 
 Run these with the relevant Kiro app **idle** (and, for the CLI, **closed** so it does
-not hold a lock on the SQLite auth store).
+not hold a lock on the SQLite auth store). `ksm` is a short alias for
+`kirov-session-manager`.
 
 ```powershell
-uv run kirov-session-manager renew                                  # hands-off refresh of every installed store (headless)
-uv run kirov-session-manager --no-ide renew                         # the Kiro CLI only
-uv run kirov-session-manager --no-cli renew                         # the Kiro IDE only
-uv run kirov-session-manager renew --headed                         # same, but show the browser
-uv run kirov-session-manager renew --check-expiry 30                # browser renewal only if <30 min refresh-token life remains
-uv run kirov-session-manager renew --schedule 15 --check-expiry 60  # daemon: poll every 15 min, renew when <60 min TTL
-uv run kirov-session-manager status                                 # per-store session/token status + profile SSO liveness
-uv run kirov-session-manager status --no-probe                      # same, but skip the (few-second) browser liveness check
-uv run kirov-session-manager -v renew                               # DEBUG logging for auth debugging -- the output contains secrets
+uv run ksm renew                           # hands-off refresh of every installed store (headless)
+uv run ksm --no-ide renew                  # the Kiro CLI only
+uv run ksm --no-cli renew                  # the Kiro IDE only
+uv run ksm renew --headed                  # same, but show the browser
+uv run ksm renew --check-expiry 30         # browser renewal only if <30 min refresh-token life remains
+uv run ksm renew --schedule 15 --check-expiry 60  # daemon: poll every 15 min, renew when <60 min TTL
+uv run ksm status                          # per-store session/token status + profile SSO liveness
+uv run ksm status --no-probe               # same, but skip the (few-second) browser liveness check
+uv run ksm -v renew                        # DEBUG logging for auth debugging -- the output contains secrets
 ```
 
 `status` answers the question that actually matters before a renewal is due: besides the
@@ -226,7 +227,7 @@ the next cycle performs a full recovery.
 Before it announces its loop, the scheduler checks the dedicated profile once — and logs
 it in if its session has lapsed, so a daemon that used to be dead on arrival now starts
 working. It only reports a problem when the device cannot vouch for itself, and then
-starts anyway and **keeps polling**: run `uv run kirov-session-manager setup` in another terminal
+starts anyway and **keeps polling**: run `uv run ksm setup` in another terminal
 and the next cycle picks up by itself, no restart needed. Every renewal re-checks the
 profile before spending any request on Identity Center, so a scheduler waiting on a human
 costs almost nothing per cycle.
@@ -248,8 +249,8 @@ Global flags (data locations and the SSO instance) precede the subcommand; two
 renew-only flags sit on `renew`:
 
 ```powershell
-uv run kirov-session-manager --cli-db D:\alt\data.sqlite3 --region eu-central-1 status
-uv run kirov-session-manager renew --profile-arn arn:aws:codewhisperer:eu-central-1:123:profile/ABC
+uv run ksm --cli-db D:\alt\data.sqlite3 --region eu-central-1 status
+uv run ksm renew --profile-arn arn:aws:codewhisperer:eu-central-1:123:profile/ABC
 ```
 
 Which stores to act on is chosen with the mutually-exclusive global flags `--no-cli` /
