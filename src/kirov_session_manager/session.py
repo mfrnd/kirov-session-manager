@@ -142,6 +142,7 @@ from kirov_session_manager.misc import (
     configure_logging,
     log_expected_failure,
     parse_expiry,
+    read_json_dict,
     require_https,
     sha12,
     validate_region,
@@ -315,26 +316,77 @@ _JS_DEBUG_ENV = ('VSCODE_INSPECTOR_OPTIONS', 'JS_DEBUG_CALLBACK_ID')
 _JS_DEBUG_REQUIRE = re.compile(r'--require\s+(?:"[^"]*js-debug[^"]*"|\S*js-debug\S*)', re.IGNORECASE)
 
 
+def _read_refresh_state() -> dict[str, dict[str, Any]]:
+    """The sidecar as a ``{fingerprint: entry}`` map, migrating the legacy form.
+
+    The file holds one entry per refresh token (keyed by its `sha12` fingerprint) so
+    several tokens -- one per selected store -- are tracked independently instead
+    of clobbering each other. The older single-record shape
+    (``{"refresh_token_sha12": ...}``) is migrated to a one-entry map on read.
+
+    :return: The fingerprint->entry map, or ``{}`` if absent/unreadable.
+    """
+    raw = read_json_dict(CONFIG.state_file)
+    if not raw:
+        return {}
+    tokens = raw.get('tokens')
+    if isinstance(tokens, dict):
+        return {k: v for k, v in tokens.items() if isinstance(v, dict)}
+    # Legacy single-record format: fold it into the keyed map under its fingerprint.
+    fp = raw.get('refresh_token_sha12')
+    if isinstance(fp, str) and isinstance(raw.get('expires_at'), str):
+        return {fp: {k: raw[k] for k in ('minted_at', 'expires_at', 'ttl_hours') if k in raw}}
+    return {}
+
+
+def _prune_expired(
+    tokens: dict[str, dict[str, Any]],
+    now: datetime.datetime,
+) -> dict[str, dict[str, Any]]:
+    """Drop entries whose tracked expiry is already past, so the file stays bounded.
+
+    Unparseable entries are kept (conservative -- a bad timestamp should not silently
+    discard tracking).
+
+    :param tokens: The fingerprint->entry map.
+    :param now: The reference time.
+    :return: The map without expired entries.
+    """
+    kept: dict[str, dict[str, Any]] = {}
+    for fp, entry in tokens.items():
+        exp = entry.get('expires_at')
+        try:
+            if not isinstance(exp, str) or parse_expiry(exp) > now:
+                kept[fp] = entry
+        except (ValueError, TypeError):
+            kept[fp] = entry
+    return kept
+
+
 def _tracked_refresh_expiry(
     refresh_token: str,
 ) -> datetime.datetime | None:
-    """When the CURRENT refresh token expires -- if this tool minted (and tracked) it.
+    """When the given refresh token expires -- if this tool minted (and tracked) it.
 
-    :param refresh_token: The refresh token currently stored in the auth store.
-    :return: The tracked expiry, or ``None`` if unknown: no/unreadable state file,
-        or the stored token's fingerprint doesn't match the one we minted (it was
-        created outside this tool, e.g. by `kiro-cli login`).
+    Looks the token up by fingerprint, so each selected store's own refresh token
+    is tracked independently.
+
+    :param refresh_token: The refresh token to look up.
+    :return: The tracked expiry, or ``None`` if unknown: no/unreadable state file, or
+        no entry for this token (it was created outside this tool, e.g. by
+        `kiro-cli login`, or belongs to a different store not yet minted here).
     """
-    if not refresh_token or not CONFIG.state_file.is_file():
+    if not refresh_token:
+        return None
+    entry = _read_refresh_state().get(sha12(refresh_token))
+    if not entry or not isinstance(entry.get('expires_at'), str):
+        if CONFIG.state_file.is_file():
+            log.debug('no tracked expiry for this refresh token (minted elsewhere / different store)')
         return None
     try:
-        state = json.loads(CONFIG.state_file.read_text(encoding='utf-8'))
-        if state.get('refresh_token_sha12') != sha12(refresh_token):
-            log.debug('refresh-token state fingerprint mismatch (token minted elsewhere); expiry unknown')
-            return None
-        return parse_expiry(state['expires_at'])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-        log.debug('could not read refresh-token state %s: %s', CONFIG.state_file, e)
+        return parse_expiry(entry['expires_at'])
+    except (ValueError, TypeError) as e:
+        log.debug('could not parse tracked refresh expiry: %s', e)
         return None
 
 
@@ -345,22 +397,28 @@ def _record_refresh_mint(
     """Persist the freshly minted refresh token's fingerprint and derived expiry
     (``minted_at`` + ``KIRO_REFRESH_TTL_HOURS``, the org's IdC session duration).
 
-    A write failure is non-fatal: the renewal itself already succeeded; losing the
-    state only costs one extra mint on the next cold start.
+    Read-modify-write so several stores' tokens accumulate side by side (keyed by
+    fingerprint); expired entries are pruned on the way. A write failure is non-fatal:
+    the renewal itself already succeeded; losing the state only costs one extra mint
+    on the next cold start.
 
     :param refresh_token: The refresh token that was just minted.
     :param minted_at: When it was minted (UTC).
     """
     expires_at = minted_at + datetime.timedelta(hours=CONFIG.refresh_ttl_hours)
-    state = {
-        'refresh_token_sha12': sha12(refresh_token),
+    tokens = _prune_expired(_read_refresh_state(), minted_at)
+    tokens[sha12(refresh_token)] = {
         'minted_at': minted_at.isoformat(timespec='seconds'),
         'expires_at': expires_at.isoformat(timespec='seconds'),
         'ttl_hours': CONFIG.refresh_ttl_hours,
     }
     try:
-        atomic_write_json(CONFIG.state_file, state)
-        log.info('refresh-token expiry tracked: %s (ttl %.1f h)', state['expires_at'], CONFIG.refresh_ttl_hours)
+        atomic_write_json(CONFIG.state_file, {'tokens': tokens})
+        log.info(
+            'refresh-token expiry tracked: %s (ttl %.1f h)',
+            expires_at.isoformat(timespec='seconds'),
+            CONFIG.refresh_ttl_hours,
+        )
     except OSError as e:
         log.warning('could not write refresh-token state %s: %s (next cold start will re-mint)', CONFIG.state_file, e)
 

@@ -298,9 +298,11 @@ read‑only snapshot.
 `_tracked_refresh_expiry` / `_record_refresh_mint` maintain the sidecar state file
 (`KIRO_STATE`): neither the auth store nor the create‑token response reveals when the
 **refresh** token expires, so each mint records a fingerprint + derived expiry
-(`Config.refresh_ttl_hours`) and reads it back only when the fingerprint still matches
-(a token minted elsewhere, e.g. `kiro-cli login`, reads as "unknown"). The record write
-is non‑fatal — a failure just costs one extra mint on the next cold start.
+(`Config.refresh_ttl_hours`), read back only for a matching fingerprint (a token minted
+elsewhere, e.g. `kiro-cli login`, reads as "unknown"). The file is a
+`{fingerprint: entry}` map so each selected store's token is tracked independently
+(the legacy single‑record shape is migrated on read; expired entries are pruned). The
+record write is non‑fatal — a failure just costs one extra mint on the next cold start.
 
 **Browser / consent flow (Playwright).** `attempt_silent_login` is the hands‑off
 login: launch the dedicated profile, wait for the SSO extension to be *enabled*

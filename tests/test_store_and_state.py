@@ -1,6 +1,7 @@
 """Auth-store access (open_store/load_rows) and refresh-expiry state tracking."""
 
 import datetime
+import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from conftest import SAMPLE_TOKEN, write_store
 
 from kirov_session_manager import session, stores
 from kirov_session_manager.exceptions import ConfigurationError, StoreError
+from kirov_session_manager.misc import sha12
 
 UTC = datetime.UTC
 
@@ -83,6 +85,52 @@ def test_tracked_expiry_fingerprint_mismatch(
 ) -> None:
     session._record_refresh_mint('refresh-A', datetime.datetime.now(UTC))
     assert session._tracked_refresh_expiry('refresh-FOREIGN') is None
+
+
+def test_tracks_multiple_tokens_independently(
+    kiro_env: SimpleNamespace,
+) -> None:
+    # Two stores' refresh tokens must not clobber each other's tracked expiry.
+    t_cli = datetime.datetime(2026, 7, 23, 10, 0, tzinfo=UTC)
+    t_ide = datetime.datetime(2026, 7, 23, 12, 0, tzinfo=UTC)
+    session._record_refresh_mint('refresh-CLI', t_cli)
+    session._record_refresh_mint('refresh-IDE', t_ide)
+    ttl = datetime.timedelta(hours=session.CONFIG.refresh_ttl_hours)
+    assert session._tracked_refresh_expiry('refresh-CLI') == t_cli + ttl
+    assert session._tracked_refresh_expiry('refresh-IDE') == t_ide + ttl
+
+
+def test_migrates_legacy_single_record(
+    kiro_env: SimpleNamespace,
+) -> None:
+    # The old flat shape is still readable and keeps tracking after the next write.
+    kiro_env.state.write_text(
+        json.dumps(
+            {
+                'refresh_token_sha12': sha12('refresh-A'),
+                'minted_at': '2026-07-23T10:00:00+00:00',
+                'expires_at': '2026-07-23T18:00:00+00:00',
+                'ttl_hours': 8.0,
+            }
+        ),
+        encoding='utf-8',
+    )
+    assert session._tracked_refresh_expiry('refresh-A') == datetime.datetime(2026, 7, 23, 18, 0, tzinfo=UTC)
+    # A new mint migrates the file to the keyed form without losing the legacy entry.
+    session._record_refresh_mint('refresh-B', datetime.datetime(2026, 7, 23, 11, 0, tzinfo=UTC))
+    state = json.loads(kiro_env.state.read_text(encoding='utf-8'))
+    assert set(state['tokens']) == {sha12('refresh-A'), sha12('refresh-B')}
+
+
+def test_prunes_expired_entries(
+    kiro_env: SimpleNamespace,
+) -> None:
+    now = datetime.datetime.now(UTC)
+    # An entry minted a full TTL ago is expired and should be dropped on the next write.
+    session._record_refresh_mint('refresh-OLD', now - datetime.timedelta(hours=session.CONFIG.refresh_ttl_hours + 1))
+    session._record_refresh_mint('refresh-NEW', now)
+    state = json.loads(kiro_env.state.read_text(encoding='utf-8'))
+    assert set(state['tokens']) == {sha12('refresh-NEW')}
 
 
 def test_tracked_expiry_tolerates_corrupt_state(

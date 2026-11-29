@@ -65,7 +65,7 @@ def test_full_device_renewal_writes_verifies_and_tracks(
     assert tok['refresh_token'] == 'refresh-B'  # noqa: S105
     assert '+00:00' in tok['expires_at']
     state = json.loads(kiro_env.state.read_text(encoding='utf-8'))
-    assert state['refresh_token_sha12'] == sha12('refresh-B')
+    assert sha12('refresh-B') in state['tokens']
 
 
 def test_check_expiry_skips_when_tracked_and_fresh(
