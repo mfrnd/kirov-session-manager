@@ -391,7 +391,7 @@ defaults → `KIRO_*` env vars via `Config.from_env`, plus the timing settings
 (no env mappings as of now); `session.CONFIG` is the
 process-wide instance — CLI args have no env counterparts today, and if one ever
 does, `main()` sets the field directly), **`misc.py`** (pure-stdlib utilities: `configure_logging`,
-`log_expected_failure`, `sha12`, `parse_expiry`, `free_port`), and
+`log_scope`, `log_expected_failure`, `sha12`, `parse_expiry`, `free_port`), and
 **`exceptions.py`** (the `ApplicationError` hierarchy, §7).
 
 Rather than catalog every function (the docstrings in `session.py` do that), this
@@ -520,6 +520,18 @@ on a *human‑recoverable* failure. `main` dispatches and hosts the **single**
 way up). `configure_logging` and `log_expected_failure` keep logging uniform — the latter
 emits one clean ERROR line (traceback only in verbose mode), keeping `log.error` out of
 `except` blocks (ruff TRY400).
+
+**Log scopes.** Every console line carries a `[scope]` tag between the level and the
+message: `[cli]` / `[ide]` for everything emitted during that store's pass, `[ksm]`
+for the shared engine, and the top‑level package name (e.g. `[botocore]`) for
+third‑party loggers. The scope lives in a context variable (`misc.log_scope`, set per
+store by `run_once`, `cmd_status` and start‑URL discovery) and is stamped onto each
+record by `misc.ScopeFilter` on the root handler. A logger per store was rejected: the
+device/PKCE/browser flows are shared code, so only a context variable tags *their*
+lines with the store they run for, and none of the call sites had to change. Context
+variables do not flow into plain threads; the one worker thread (the PKCE loopback
+server) does not log, and a future one that does must start via
+`contextvars.copy_context().run`.
 
 ### 4.1 Grounded consent selectors
 

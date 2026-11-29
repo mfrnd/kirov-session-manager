@@ -142,6 +142,7 @@ from kirov_session_manager.misc import (
     atomic_write_json,
     configure_logging,
     log_expected_failure,
+    log_scope,
     parse_expiry,
     read_json_dict,
     require_https,
@@ -2314,25 +2315,28 @@ def run_once(
     processed = 0
     first_error: ApplicationError | None = None
     for store in targets:
-        if not _report_presence(store):
-            continue
-        try:
-            with store.open() as store_session:
-                _renew_cycle(args, store_session)
-            processed += 1
-        except StoreError as e:
-            if e.retryable:
-                first_error = first_error or e
-                log.warning('%s (%s): %s -- trying the remaining store(s)', store.app_label, store.key, e)
+        # Every line of this store's pass -- the shared flows it calls included --
+        # carries the store's tag (see misc.log_scope).
+        with log_scope(store.key):
+            if not _report_presence(store):
                 continue
-            # A present-but-unusable store (e.g. missing DB) is logged and skipped so
-            # the other selected stores still get their turn.
-            log_expected_failure('%s (%s): %s -- skipping', store.app_label, store.key, e)
-        except ApplicationError as e:
-            if e.human_recoverable:
-                raise  # the shared profile needs a human; every other store would fail the same way
-            first_error = first_error or e
-            log.warning('%s (%s) failed: %s -- trying the remaining store(s)', store.app_label, store.key, e)
+            try:
+                with store.open() as store_session:
+                    _renew_cycle(args, store_session)
+                processed += 1
+            except StoreError as e:
+                if e.retryable:
+                    first_error = first_error or e
+                    log.warning('%s: %s -- trying the remaining store(s)', store.app_label, e)
+                    continue
+                # A present-but-unusable store (e.g. missing DB) is logged and skipped so
+                # the other selected stores still get their turn.
+                log_expected_failure('%s: %s -- skipping', store.app_label, e)
+            except ApplicationError as e:
+                if e.human_recoverable:
+                    raise  # the shared profile needs a human; every other store would fail the same way
+                first_error = first_error or e
+                log.warning('%s failed: %s -- trying the remaining store(s)', store.app_label, e)
     if first_error is not None:
         raise first_error
     if processed == 0:
@@ -2350,9 +2354,9 @@ def _report_presence(
     :return: ``True`` if installed (caller should act on it); ``False`` to skip.
     """
     if store.installed():
-        log.info('%s (%s): installed; store at %s', store.app_label, store.key, store.location)
+        log.info('%s: installed; store at %s', store.app_label, store.location)
         return True
-    log.info('%s (%s): not installed (%s not found) -- skipping', store.app_label, store.key, store.install_dir)
+    log.info('%s: not installed (%s not found) -- skipping', store.app_label, store.install_dir)
     return False
 
 
@@ -2615,10 +2619,11 @@ def _derive_start_url(
     """
     for store in _select_stores(args or argparse.Namespace()):
         try:
-            with store.open(read_only=True) as sess:
+            with log_scope(store.key), store.open(read_only=True) as sess:
                 url = sess.read_token().get('start_url') or sess.read_start_url()
         except StoreError as e:
-            log.debug('%s store not readable (%s); trying the next source', store.key, e)
+            with log_scope(store.key):
+                log.debug('store not readable (%s); trying the next source', e)
             continue
         if url:
             return str(url)
@@ -2816,7 +2821,8 @@ def cmd_status(
     for i, store in enumerate(_select_stores(args)):
         if i:
             log.info('')  # blank line between per-store sections
-        _status_one(args, store)
+        with log_scope(store.key):
+            _status_one(args, store)
     return 0
 
 
@@ -2841,7 +2847,7 @@ def _status_one(
         log.info('status       : store unavailable (%s)', e)
         return
 
-    log.info('auth store   : %s (%s)', store.location, store.key)
+    log.info('auth store   : %s', store.location)
     log.info(
         'dedicated dir: %s (%s)',
         CONFIG.ded_profile,

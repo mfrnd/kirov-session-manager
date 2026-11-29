@@ -293,6 +293,22 @@ screenshot of an unconfirmed approval goes to the tool's data folder
 (`%LOCALAPPDATA%\kirov-session-manager\renew_approve_debug.png`), not the current
 directory.
 
+**Reading the log.** Every line carries a scope tag right after the level, so it is
+obvious which path produced it:
+
+```text
+2026-12-03T22:10:01+0100 INFO    [ksm] scheduler started: renewing every 15 min
+2026-12-03T22:10:01+0100 INFO    [cli] Kiro CLI: installed; store at ...\Kiro-Cli\data.sqlite3
+2026-12-03T22:10:02+0100 INFO    [cli] [1/3] starting device authorization (reusing existing client)...
+2026-12-03T22:10:09+0100 INFO    [ide] Kiro IDE: installed; store at ...\.aws\sso\cache\kiro-auth-token.json
+2026-12-03T22:10:12+0100 DEBUG   [botocore] Making request for OperationModel(name=CreateToken) ...
+```
+
+`[cli]` / `[ide]` mark everything done for that store — including the shared device,
+PKCE and browser flows it runs — `[ksm]` marks the shared engine (scheduler, `setup`,
+the dedicated profile's preflight), and a library name such as `[botocore]` marks
+third-party output (only seen with `-v`).
+
 The full list of variables, flags, and defaults is in
 [ARCHITECTURE.md](ARCHITECTURE.md#51-configuration-env-vars--cli-overrides).
 

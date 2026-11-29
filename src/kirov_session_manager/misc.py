@@ -5,6 +5,8 @@ Pure stdlib -- boto/playwright specifics stay in session.py."""
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import datetime
 import hashlib
 import json
@@ -15,11 +17,31 @@ import socket
 import tempfile
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from kirov_session_manager.exceptions import ConfigurationError
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 log = logging.getLogger(__name__)
+
+#: The scope of the shared engine: everything that is not one store's own pass
+#: (the scheduler, `setup`, the dedicated browser profile, start-up and shutdown).
+ENGINE_SCOPE = 'ksm'
+#: The top-level package of this tool's own loggers. Records from any other logger
+#: (botocore, urllib3, ... under ``-v``) are tagged with that library's name instead,
+#: so third-party debug output is never mistaken for one of ours. ``__main__`` counts
+#: as ours: it is the module's logger name under ``python -m kirov_session_manager.session``.
+_OWN_PACKAGES = frozenset({__name__.split('.')[0], '__main__'})
+#: The scope the current code runs in; set per store by `log_scope`. A context
+#: variable rather than a logger per store, so every line emitted during a store's
+#: pass -- including the shared helpers it calls -- is tagged without passing a
+#: logger through every function.
+_SCOPE: contextvars.ContextVar[str] = contextvars.ContextVar('ksm_log_scope', default=ENGINE_SCOPE)
+#: The console line format: the scope tag sits between the level and the message.
+LOG_FORMAT = '%(asctime)s %(levelname)-7s [%(scope)s] %(message)s'
+LOG_DATEFMT = '%Y-%m-%dT%H:%M:%S%z'
 
 #: An AWS region name as it appears in a hostname (``eu-central-1``, ``us-gov-west-1``).
 #: Validated before it is interpolated into a URL this tool builds itself (the Q
@@ -28,10 +50,53 @@ log = logging.getLogger(__name__)
 _REGION_RE = re.compile(r'^[a-z]{2,}(?:-[a-z]+)+-\d{1,2}$')
 
 
+@contextlib.contextmanager
+def log_scope(
+    scope: str,
+) -> Iterator[None]:
+    """Tag every log line emitted inside the block with `scope` (e.g. a store key).
+
+    Nesting works as expected: the previous scope is restored on exit, also when the
+    block raises. Context variables do not flow into plain threads; code that logs
+    from a worker thread must start it via ``contextvars.copy_context().run``.
+
+    :param scope: The tag to show, e.g. ``'cli'`` or ``'ide'``.
+    :return: Context manager; the scope applies for the duration of the block.
+    """
+    token = _SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _SCOPE.reset(token)
+
+
+class ScopeFilter(logging.Filter):
+    """Stamp each record with ``record.scope`` for the ``[%(scope)s]`` tag.
+
+    Records of this tool's own loggers get the current `log_scope` (``ksm`` outside
+    any store); records of third-party loggers get their top-level package name. A
+    scope passed explicitly via ``extra={'scope': ...}`` is left alone.
+    """
+
+    def filter(
+        self,
+        record: logging.LogRecord,
+    ) -> bool:
+        """:return: Always ``True`` -- the filter annotates, it never drops a record."""
+        if not hasattr(record, 'scope'):
+            package = record.name.split('.')[0]
+            record.scope = _SCOPE.get() if package in _OWN_PACKAGES else package
+        return True
+
+
 def configure_logging(
     verbose: bool,
 ) -> None:
     """Initialize root logging for the CLI.
+
+    Every line carries a scope tag (`ScopeFilter`): ``[cli]`` / ``[ide]`` for the store
+    whose pass emitted it, ``[ksm]`` for the shared engine, or the library name for
+    third-party output.
 
     ``-v`` is a deliberate **debugging** switch for authentication problems: at DEBUG,
     botocore logs complete request parameters and response bodies, which include
@@ -42,11 +107,10 @@ def configure_logging(
 
     :param verbose: Enable DEBUG-level logging (from ``-v``); INFO otherwise.
     """
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format='%(asctime)s %(levelname)-7s %(message)s',
-        datefmt='%Y-%m-%dT%H:%M:%S%z',
-    )
+    handler = logging.StreamHandler()
+    handler.addFilter(ScopeFilter())
+    handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT))
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=[handler])
 
 
 def log_expected_failure(
