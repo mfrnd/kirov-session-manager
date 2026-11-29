@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import SAMPLE_TOKEN, write_store
 
-from kirov_session_manager import session
+from kirov_session_manager import session, stores
 from kirov_session_manager.exceptions import ConfigurationError, StoreError
 
 UTC = datetime.UTC
@@ -18,7 +18,7 @@ def test_open_store_yields_rows_and_closes(
     kiro_env: SimpleNamespace,
 ) -> None:
     with session.open_store() as (con, rows):
-        assert session.TOKEN_KEY in rows
+        assert stores.TOKEN_KEY in rows
         assert con.execute('SELECT 1').fetchone() == (1,)
     with pytest.raises(sqlite3.ProgrammingError):
         con.execute('SELECT 1')
@@ -60,7 +60,7 @@ def test_load_rows_snapshot(
     kiro_env: SimpleNamespace,
 ) -> None:
     rows = session.load_rows()
-    assert set(rows) == {session.TOKEN_KEY, session.REG_KEY}
+    assert set(rows) == {stores.TOKEN_KEY, stores.REG_KEY}
 
 
 def test_tracked_expiry_unknown_without_state(

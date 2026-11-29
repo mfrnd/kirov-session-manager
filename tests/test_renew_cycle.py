@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from conftest import SAMPLE_REG, SAMPLE_TOKEN, write_store
 
-from kirov_session_manager import session
+from kirov_session_manager import session, stores
 from kirov_session_manager.exceptions import (
     ApprovalTimeoutError,
     DeviceComplianceError,
@@ -50,7 +50,7 @@ def _stored_token(
     db: Path,
 ) -> dict[str, Any]:
     token: dict[str, Any] = json.loads(
-        dict(sqlite3.connect(db).execute('SELECT key, value FROM auth_kv'))[session.TOKEN_KEY]
+        dict(sqlite3.connect(db).execute('SELECT key, value FROM auth_kv'))[stores.TOKEN_KEY]
     )
     return token
 
@@ -186,7 +186,7 @@ def test_pkce_branch_writes_registration_row(
     )
     assert session.run_once(ARGS) == 0
     rows = dict(sqlite3.connect(kiro_env.db).execute('SELECT key, value FROM auth_kv'))
-    assert json.loads(rows[session.REG_KEY])['client_id'] == 'client-id-NEW'
+    assert json.loads(rows[stores.REG_KEY])['client_id'] == 'client-id-NEW'
 
 
 def test_preflight_fails_before_spending_a_device_code(

@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 
 import pytest
 
-from kirov_session_manager import session
+from kirov_session_manager import session, stores
 
 SAMPLE_TOKEN: dict[str, Any] = {
     'access_token': 'access-A',
@@ -50,11 +50,11 @@ def write_store(
     con.execute('DELETE FROM auth_kv')
     con.execute('DELETE FROM state')
     if token is not None:
-        con.execute('INSERT INTO auth_kv(key, value) VALUES(?, ?)', (session.TOKEN_KEY, json.dumps(token)))
+        con.execute('INSERT INTO auth_kv(key, value) VALUES(?, ?)', (stores.TOKEN_KEY, json.dumps(token)))
     if reg is not None:
-        con.execute('INSERT INTO auth_kv(key, value) VALUES(?, ?)', (session.REG_KEY, json.dumps(reg)))
+        con.execute('INSERT INTO auth_kv(key, value) VALUES(?, ?)', (stores.REG_KEY, json.dumps(reg)))
     if profile is not None:
-        con.execute('INSERT INTO state(key, value) VALUES(?, ?)', (session.PROFILE_KEY, json.dumps(profile)))
+        con.execute('INSERT INTO state(key, value) VALUES(?, ?)', (stores.PROFILE_KEY, json.dumps(profile)))
     con.commit()
     con.close()
 

@@ -1,9 +1,13 @@
-# KiroV Session Manager (`src/kirov_session_manager/session.py`) — Architecture
+# KiroV Session Manager — Architecture
 
 A small tool that keeps a **Kiro CLI** IAM Identity Center (SSO‑OIDC) session alive
 by minting a **fresh refresh token** and writing it into Kiro's local auth store,
 approving the required browser consent **hands‑off** through a dedicated Chrome
 profile.
+
+The code is split across `src/kirov_session_manager/`: `session.py` (the renewal
+engine, flows, CLI), `stores.py` (the `AuthStore` backends), `config.py`, `misc.py`
+and `exceptions.py`.
 
 ---
 
@@ -95,7 +99,7 @@ garbage; the refresh still succeeded and Kiro wrote a refreshed token back to di
 
 ```mermaid
 flowchart TD
-    entry["kirov-session-manager (kiro/session.py)"]
+    entry["kirov-session-manager (kirov_session_manager/session.py)"]
     entry -->|"read region / start_url / scopes<br/>(from auth_kv, else env defaults)"| branch{registration present?}
 
     branch -->|yes| dev["DEVICE AUTHORIZATION FLOW<br/>(reuse Kiro's existing client)"]
@@ -232,9 +236,9 @@ is the finish signal and that the command exits a moment later.
 
 ## 4. Component map (functions)
 
-The package is split into four modules under `kirov_session_manager`:
-**`session.py`** (the app: flows, auth store, state tracking, CLI — all boto and
-playwright specifics), **`config.py`** (the `Config` dataclass: every env-backed setting,
+The package is split into five modules under `kirov_session_manager`:
+**`session.py`** (the app: the renewal engine, flows, state tracking, CLI — all boto and
+playwright specifics), **`stores.py`** (the `AuthStore` backends, §4.2), **`config.py`** (the `Config` dataclass: every env-backed setting,
 defaults → `KIRO_*` env vars via `Config.from_env`, plus the timing settings
 (no env mappings as of now); `session.CONFIG` is the
 process-wide instance — CLI args have no env counterparts today, and if one ever
@@ -246,10 +250,14 @@ Rather than catalog every function (the docstrings in `session.py` do that), thi
 groups them by concern and records only the design rationale that isn't obvious from
 a signature:
 
-**Auth store & expiry tracking.** `open_store()` is a context manager over
-`data.sqlite3` yielding `(con, rows)` that always closes the connection — hand‑rolled
-because sqlite3's connection‑as‑CM only commits/rolls back, it does **not** close — and
-tolerates missing rows (post‑logout); `load_rows()` is its read‑only snapshot.
+**Auth store & expiry tracking.** The renewal engine reads and writes through a
+`StoreSession` obtained from an `AuthStore` (§4.2), so it is backend‑agnostic; the
+write is verified by reading it back through the same handle. For the CLI backend,
+`open_store()` remains a thin compatibility wrapper that yields the legacy
+`(con, rows)` pair (a context manager over `data.sqlite3` that always closes the
+connection — hand‑rolled because sqlite3's connection‑as‑CM only commits/rolls back, it
+does **not** close — and tolerates missing rows post‑logout); `load_rows()` is its
+read‑only snapshot.
 `_tracked_refresh_expiry` / `_record_refresh_mint` maintain the sidecar state file
 (`KIRO_STATE`): neither the auth store nor the create‑token response reveals when the
 **refresh** token expires, so each mint records a fingerprint + derived expiry
@@ -340,8 +348,9 @@ and throttling are transient, other API rejections answer the same on every retr
 **CLI & scheduling.** `parse_args` builds the `setup` / `renew` / `status` subcommands
 (`-v` before or after; global config flags before the subcommand, §5.1), and
 `_apply_cli_overrides` overlays those flags onto `CONFIG` (CLI > env > default). `_renew_cycle` is the renewal body (check‑expiry gate on the
-refresh token → device vs PKCE branch → write → verify → record); `run_once` wraps it in
-`with open_store()`. `cmd_setup` / `cmd_renew` / `cmd_status` are the handlers —
+refresh token → device vs PKCE branch → write → verify → record), run against a
+`StoreSession`; `run_once` opens the CLI store and runs `_renew_cycle` against it.
+`cmd_setup` / `cmd_renew` / `cmd_status` are the handlers —
 `cmd_renew` optionally loops every `--schedule` minutes, quick‑retrying *retryable*
 failures (a near‑expiry token can't wait a whole interval) up to `max_quick_retries`
 before exiting with the error's `code`; it probes the profile once via
@@ -426,6 +435,29 @@ would not apply to it. The refusal page itself cannot be produced on demand, so 
 codes are grounded in Microsoft's documentation and the `$Config` shape in a live
 Entra error page; a refusal that rendered differently would still fail, just as a
 generic error instead of exit code `13`.
+
+---
+
+### 4.2 The `AuthStore` abstraction (`stores.py`)
+
+The renewal engine does not know where a session is stored. It talks to an
+`AuthStore` (one per store), which yields a writable `StoreSession` exposing the
+three records the engine cares about — the session **token**, the client
+**registration**, and the Q Developer **profile** — in one canonical model. That
+model is the Kiro CLI's own snake_case JSON shape (`access_token`, `refresh_token`,
+`expires_at`, `client_id`, `client_secret`, `profile_name`, …); each backend
+translates to and from it, and the engine verifies a write by reading it back through
+the same handle, so the verification is identical for every backend.
+
+One backend implements it:
+
+- **`KiroCliStore` / `KiroCliSession`** — the CLI's SQLite `auth_kv` / `state` tables.
+  The CLI's on‑disk shape *is* the canonical model, so there is no mapping. `open()`
+  owns and closes the connection (and still backs `open_store()`).
+
+A logged‑out store has no client registration to reuse; the CLI backend then
+self‑registers a public client the way `kiro-cli` does, via the PKCE flow (verified:
+the backend accepts such tokens).
 
 ---
 
@@ -560,7 +592,7 @@ managers on the way up.
   5. Build the new token row; `INSERT OR REPLACE` it (upsert so a missing row is recreated).
   6. **Verify**: re-read and assert the refresh token changed and the access expiry is in
      the future; else raise `VerificationError`. The DB connection is always closed by
-     the `open_store()` context manager, however the cycle exits.
+     the store's `open()` context manager, however the cycle exits.
 
 ---
 

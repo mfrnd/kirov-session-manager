@@ -136,6 +136,11 @@ from kirov_session_manager.misc import (
     parse_expiry,
     sha12,
 )
+from kirov_session_manager.stores import (
+    TOKEN_KEY,
+    KiroCliStore,
+    StoreSession,
+)
 
 if TYPE_CHECKING:
     # Annotation-only imports: playwright stays a lazy runtime import (see do_setup
@@ -148,13 +153,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-TOKEN_KEY = 'kirocli:odic:token'  # noqa: S105 -- sqlite row key name, not a secret
-REG_KEY = 'kirocli:odic:device-registration'
-# kiro-cli reads the selected Q Developer profile from the `state` table under this
-# key; it attaches that profileArn to every chat request (else the backend rejects
-# with 'profileArn is required'). kiro-cli establishes it at `login`; a `kiro-cli
-# logout` wipes it, so our post-logout renewal must re-establish it (see _ensure_profile).
-PROFILE_KEY = 'api.codewhisperer.profile'
 # Q Developer control plane (AWS JSON 1.0, bearer-authed). Reverse-engineered from
 # kiro-cli: ListAvailableProfiles returns the profiles the SSO user is entitled to.
 Q_ENDPOINT = 'https://q.{region}.amazonaws.com/'
@@ -339,29 +337,6 @@ def _record_refresh_mint(
         log.warning('could not write refresh-token state %s: %s (next cold start will re-mint)', CONFIG.state_file, e)
 
 
-def _stored_profile(
-    con: sqlite3.Connection,
-) -> dict[str, str] | None:
-    """The Q Developer profile kiro-cli currently has stored, if any.
-
-    :param con: Open connection to the Kiro auth store (holds the ``state`` table).
-    :return: The parsed profile dict (with at least ``arn``), or ``None`` if none is
-        stored / unreadable.
-    """
-    try:
-        row = con.execute('SELECT value FROM state WHERE key=?', (PROFILE_KEY,)).fetchone()
-    except sqlite3.OperationalError as e:
-        log.debug('could not read %s from state: %s', PROFILE_KEY, e)
-        return None
-    if not row or not row[0]:
-        return None
-    try:
-        prof = json.loads(row[0])
-    except (ValueError, TypeError):
-        return None
-    return prof if isinstance(prof, dict) and prof.get('arn') else None
-
-
 def _list_available_profiles(
     access_token: str,
     region: str,
@@ -437,7 +412,7 @@ def _select_profile(
 def _ensure_profile(
     access_token: str,
     region: str,
-    con: sqlite3.Connection,
+    store: StoreSession,
 ) -> None:
     """Ensure kiro-cli has a Q Developer profile stored so chat requests carry a
     profileArn.
@@ -445,15 +420,15 @@ def _ensure_profile(
     kiro-cli establishes this at ``login`` and wipes it at ``logout``; after a
     logout our renewal mints a token but leaves no profile, so every chat request
     fails 'profileArn is required'. This replicates kiro-cli's resolution
-    (ListAvailableProfiles -> store under ``api.codewhisperer.profile``). Best-effort:
+    (ListAvailableProfiles -> store under the backend's profile record). Best-effort:
     a failure here never fails the (already successful) token renewal, and an
     existing selection is left untouched.
 
     :param access_token: The freshly minted bearer access token.
     :param region: The session region hosting the Q Developer endpoint.
-    :param con: Open connection to the Kiro auth store.
+    :param store: The open store session to read/write the profile through.
     """
-    if _stored_profile(con) is not None:
+    if store.read_profile() is not None:
         return  # kiro-cli / the user already selected one -- leave it
     try:
         profiles = _list_available_profiles(access_token, region)
@@ -471,11 +446,9 @@ def _ensure_profile(
             "is required'. Check the IAM Identity Center assignment.",
         )
         return
-    value = json.dumps({'arn': chosen['arn'], 'profile_name': chosen.get('profileName', '')})
     try:
-        con.execute('INSERT OR REPLACE INTO state(key, value) VALUES(?, ?)', (PROFILE_KEY, value))
-        con.commit()
-    except sqlite3.OperationalError as e:
+        store.write_profile({'arn': chosen['arn'], 'profile_name': chosen.get('profileName', '')})
+    except DbWriteError as e:
         log.warning('could not store the Q Developer profile: %s', e)
         return
     log.info('established Q Developer profile for kiro-cli: %s (%s)', chosen.get('profileName'), chosen['arn'])
@@ -483,28 +456,19 @@ def _ensure_profile(
 
 @contextlib.contextmanager
 def open_store() -> Generator[tuple[sqlite3.Connection, dict[str, str]]]:
-    """Open the auth store; always closes the connection -- including on a failed
-    read and on the way up when the caller's body raises.
+    """Open the CLI auth store, yielding the legacy ``(con, rows)`` pair.
 
-    Tolerates missing token/registration rows (e.g. after `kiro-cli logout`); the
-    caller self-heals by re-registering as needed. NOTE: sqlite3's own
-    connection-as-context-manager only commits/rolls back, it does NOT close --
-    hence this hand-rolled manager.
+    A thin compatibility wrapper over `KiroCliStore`: the renewal engine now talks to
+    stores through the `StoreSession` abstraction, but `load_rows` / `_derive_start_url`
+    and the status/store tests still want the raw connection plus an ``auth_kv``
+    snapshot. The store owns and closes the connection on the way out.
 
-    :return: Context manager yielding ``(con, rows)`` -- the live writable
-        connection and a snapshot of the ``auth_kv`` table.
+    :return: Context manager yielding ``(con, rows)`` -- the live writable connection
+        and a snapshot of the ``auth_kv`` table.
+    :raises StoreError: The DB is missing (non-retryable) or unreadable (retryable).
     """
-    if not CONFIG.db.is_file():
-        raise StoreError(f'sqlite store not found: {CONFIG.db}')
-    con = sqlite3.connect(CONFIG.db, timeout=CONFIG.db_timeout_seconds)
-    try:
-        try:
-            rows = dict(con.execute('SELECT key, value FROM auth_kv'))
-        except sqlite3.OperationalError as e:
-            raise StoreError(f'cannot read auth_kv (is Kiro locking the CONFIG.db?): {e}', retryable=True) from e
-        yield con, rows
-    finally:
-        con.close()
+    with KiroCliStore(CONFIG).open() as sess:
+        yield sess.con, sess.rows
 
 
 def load_rows() -> dict[str, str]:
@@ -1749,7 +1713,7 @@ def _access_refresh_due(
 
 
 def _store_access_refresh(
-    con: sqlite3.Connection,
+    store: StoreSession,
     token: dict[str, Any],
     response: CreateTokenResponseTypeDef,
     region: str,
@@ -1765,18 +1729,14 @@ def _store_access_refresh(
         token['refresh_token'] = refresh
     token['access_token'] = access
     token['expires_at'] = (now + datetime.timedelta(seconds=ttl)).isoformat(timespec='seconds')
-    try:
-        con.execute('INSERT OR REPLACE INTO auth_kv(key, value) VALUES(?, ?)', (TOKEN_KEY, json.dumps(token)))
-        con.commit()
-    except sqlite3.OperationalError as e:
-        raise DbWriteError(f'sqlite write failed (CONFIG.db locked by running Kiro?): {e}') from e
-    stored = json.loads(next(con.execute('SELECT value FROM auth_kv WHERE key=?', (TOKEN_KEY,)))[0])
+    store.write_token(token)
+    stored = store.read_token()
     if stored.get('access_token') != access or parse_expiry(stored['expires_at']) <= now:
         raise VerificationError('access-token refresh verification failed')
     if rotated:
         assert refresh is not None  # narrowed by `rotated`
         _record_refresh_mint(refresh, now)
-    _ensure_profile(access, region, con)
+    _ensure_profile(access, region, store)
     log.info(
         'access token refreshed without browser authorization; expires_at=%s (~%ds)',
         stored['expires_at'],
@@ -1939,7 +1899,7 @@ def parse_args(
 def run_once(
     args: argparse.Namespace,
 ) -> int:
-    """Perform one renewal cycle.
+    """Perform one renewal cycle against the CLI auth store.
 
     On error it raises ApplicationError so the caller (single run or scheduler
     loop) can handle it.
@@ -1947,26 +1907,23 @@ def run_once(
     :param args: Parsed CLI namespace (``check_expiry``, ``headed``, ...).
     :return: ``0`` on success or on a check-expiry skip.
     """
-    with open_store() as (con, rows):
-        return _renew_cycle(args, con, rows)
+    with KiroCliStore(CONFIG).open() as store:
+        return _renew_cycle(args, store)
 
 
-def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hurts traceability
+def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts traceability
     args: argparse.Namespace,
-    con: sqlite3.Connection,
-    rows: dict[str, str],
+    store: StoreSession,
 ) -> int:
     """The renewal body: check-expiry gate -> device or PKCE flow -> write -> verify.
 
     :param args: Parsed CLI namespace (``check_expiry``, ``headed``, ...).
-    :param con: Live writable connection to the auth store (owned by the caller's
-        ``open_store()`` context).
-    :param rows: Snapshot of the ``auth_kv`` table (token/registration rows may be
-        absent post-logout).
+    :param store: The open store session the token/registration/profile are read
+        from and written back through (owned by the caller's ``open`` context).
     :return: ``0`` on success or on a check-expiry skip.
     """
-    token = json.loads(rows[TOKEN_KEY]) if TOKEN_KEY in rows else {}
-    reg = json.loads(rows[REG_KEY]) if REG_KEY in rows else {}
+    token = store.read_token()
+    reg = store.read_registration()
 
     region = _required_setting(
         token.get('region') or reg.get('region') or CONFIG.region,
@@ -2030,7 +1987,7 @@ def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hur
                     old_refresh,
                 )
                 if refreshed is not None:
-                    _store_access_refresh(con, token, refreshed, region, now)
+                    _store_access_refresh(store, token, refreshed, region, now)
                     log.info('SUCCESS')
                     return 0
             log.info(
@@ -2098,8 +2055,7 @@ def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hur
             not args.headed,
         )
         new_reg, resp = pkce_login(region, start_url, scopes, headless=not args.headed)
-        con.execute('INSERT OR REPLACE INTO auth_kv(key, value) VALUES(?, ?)', (REG_KEY, json.dumps(new_reg)))
-        con.commit()
+        store.write_registration(new_reg)
         log.info('registered a new Kiro-compatible client (secret expires %s)', new_reg['client_secret_expires_at'])
 
     new_access = resp['accessToken']
@@ -2122,13 +2078,9 @@ def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hur
     token['start_url'] = start_url
     token.setdefault('oauth_flow', 'Pkce')
 
-    try:
-        con.execute('INSERT OR REPLACE INTO auth_kv(key, value) VALUES(?, ?)', (TOKEN_KEY, json.dumps(token)))
-        con.commit()
-    except sqlite3.OperationalError as e:
-        raise DbWriteError(f'sqlite write failed (CONFIG.db locked by running Kiro?): {e}') from e
+    store.write_token(token)
 
-    stored = json.loads(next(con.execute('SELECT value FROM auth_kv WHERE key=?', (TOKEN_KEY,)))[0])
+    stored = store.read_token()
     stored_exp = parse_expiry(stored['expires_at'])
     rotated = stored['refresh_token'] != old_refresh
     ok = stored['access_token'] == new_access and rotated and stored_exp > now
@@ -2141,7 +2093,7 @@ def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hur
     log.info('access expires_at=%s (~%ds)', stored['expires_at'], int((stored_exp - now).total_seconds()))
     _record_refresh_mint(stored['refresh_token'], now)
     # After a `kiro-cli logout` the profile is gone; re-establish it so chat works.
-    _ensure_profile(new_access, region, con)
+    _ensure_profile(new_access, region, store)
     log.info('SUCCESS')
     return 0
 
@@ -2361,12 +2313,13 @@ def cmd_status(
     :param args: Parsed CLI namespace (``no_probe``).
     :return: ``0`` (status is informational; missing rows are not an error).
     """
-    with open_store() as (con, rows):
-        profile = _stored_profile(con)
-    token = json.loads(rows[TOKEN_KEY]) if TOKEN_KEY in rows else {}
-    reg = json.loads(rows[REG_KEY]) if REG_KEY in rows else {}
+    store = KiroCliStore(CONFIG)
+    with store.open() as sess:
+        token = sess.read_token()
+        reg = sess.read_registration()
+        profile = sess.read_profile()
 
-    log.info('auth store   : %s', CONFIG.db)
+    log.info('auth store   : %s', store.location)
     log.info(
         'dedicated dir: %s (%s)',
         CONFIG.ded_profile,

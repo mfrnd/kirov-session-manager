@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from kirov_session_manager import session
+from kirov_session_manager import session, stores
 
 P1 = {'arn': 'arn:aws:codewhisperer:eu-central-1:111:profile/AAA', 'profileName': 'Prof-A'}
 P2 = {'arn': 'arn:aws:codewhisperer:eu-central-1:222:profile/BBB', 'profileName': 'Prof-B'}
@@ -29,23 +29,23 @@ def test_stored_profile_reads_state() -> None:
     con = _bare_store()
     con.execute(
         'INSERT INTO state(key, value) VALUES(?, ?)',
-        (session.PROFILE_KEY, json.dumps({'arn': 'arn:x', 'profile_name': 'X'})),
+        (stores.PROFILE_KEY, json.dumps({'arn': 'arn:x', 'profile_name': 'X'})),
     )
-    assert session._stored_profile(con) == {'arn': 'arn:x', 'profile_name': 'X'}
+    assert stores._stored_profile(con) == {'arn': 'arn:x', 'profile_name': 'X'}
 
 
 def test_stored_profile_none_when_absent_or_bad() -> None:
     con = _bare_store()
-    assert session._stored_profile(con) is None  # empty
-    con.execute('INSERT INTO state(key, value) VALUES(?, ?)', (session.PROFILE_KEY, 'not json'))
-    assert session._stored_profile(con) is None  # corrupt
-    con.execute('UPDATE state SET value=? WHERE key=?', (json.dumps({'no': 'arn'}), session.PROFILE_KEY))
-    assert session._stored_profile(con) is None  # no arn
+    assert stores._stored_profile(con) is None  # empty
+    con.execute('INSERT INTO state(key, value) VALUES(?, ?)', (stores.PROFILE_KEY, 'not json'))
+    assert stores._stored_profile(con) is None  # corrupt
+    con.execute('UPDATE state SET value=? WHERE key=?', (json.dumps({'no': 'arn'}), stores.PROFILE_KEY))
+    assert stores._stored_profile(con) is None  # no arn
 
 
 def test_stored_profile_tolerates_missing_state_table() -> None:
     con = sqlite3.connect(':memory:')  # no `state` table at all
-    assert session._stored_profile(con) is None
+    assert stores._stored_profile(con) is None
 
 
 def test_select_profile_single() -> None:
@@ -116,30 +116,30 @@ def test_ensure_profile_skips_when_present(monkeypatch: pytest.MonkeyPatch) -> N
     con = _bare_store()
     con.execute(
         'INSERT INTO state(key, value) VALUES(?, ?)',
-        (session.PROFILE_KEY, json.dumps({'arn': 'arn:existing', 'profile_name': 'keep'})),
+        (stores.PROFILE_KEY, json.dumps({'arn': 'arn:existing', 'profile_name': 'keep'})),
     )
 
     def boom(*_a: object) -> list[dict[str, str]]:
         raise AssertionError('must not resolve when a profile is already stored')
 
     monkeypatch.setattr(session, '_list_available_profiles', boom)
-    session._ensure_profile('tok', 'eu-central-1', con)
-    assert session._stored_profile(con) == {'arn': 'arn:existing', 'profile_name': 'keep'}
+    session._ensure_profile('tok', 'eu-central-1', stores.KiroCliSession(con, {}))
+    assert stores._stored_profile(con) == {'arn': 'arn:existing', 'profile_name': 'keep'}
 
 
 def test_ensure_profile_resolves_and_stores(monkeypatch: pytest.MonkeyPatch) -> None:
     con = _bare_store()
     monkeypatch.setattr(session, '_list_available_profiles', lambda *_a: [P1])
-    session._ensure_profile('tok', 'eu-central-1', con)
-    stored = session._stored_profile(con)
+    session._ensure_profile('tok', 'eu-central-1', stores.KiroCliSession(con, {}))
+    stored = stores._stored_profile(con)
     assert stored == {'arn': P1['arn'], 'profile_name': P1['profileName']}  # camelName -> snake storage
 
 
 def test_ensure_profile_empty_list_stores_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     con = _bare_store()
     monkeypatch.setattr(session, '_list_available_profiles', lambda *_a: [])
-    session._ensure_profile('tok', 'eu-central-1', con)
-    assert session._stored_profile(con) is None
+    session._ensure_profile('tok', 'eu-central-1', stores.KiroCliSession(con, {}))
+    assert stores._stored_profile(con) is None
 
 
 def test_ensure_profile_http_failure_is_nonfatal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -149,8 +149,8 @@ def test_ensure_profile_http_failure_is_nonfatal(monkeypatch: pytest.MonkeyPatch
         raise urllib.error.URLError('network down')
 
     monkeypatch.setattr(session, '_list_available_profiles', boom)
-    session._ensure_profile('tok', 'eu-central-1', con)  # must not raise
-    assert session._stored_profile(con) is None
+    session._ensure_profile('tok', 'eu-central-1', stores.KiroCliSession(con, {}))  # must not raise
+    assert stores._stored_profile(con) is None
 
 
 def test_status_shows_profile(
