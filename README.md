@@ -39,6 +39,12 @@ own way and writes the token, registration, and connection descriptor the IDE re
 Run renewals with the relevant Kiro app idle so it is not mid-refresh; it picks up the
 fresh token on its next access-token refresh (verified against a live IDE).
 
+> **Kiro IDE: a "Reconnect?" popup can be closed.** When `ksm` refreshes the IDE's
+> token in the background, the IDE may still show a **"Reconnect?"** popup for the
+> session it considered lapsed. Once `ksm` has written the fresh token, simply close the
+> popup — there is no need to reconnect or sign in again; the IDE continues with the
+> renewed session.
+
 Both stores share one IdC SSO session: they federate to the same Identity Center
 instance, so the single login held in the dedicated Chrome profile serves both — each
 just performs its own OIDC client authorization on top of it (no second browser

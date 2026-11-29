@@ -233,7 +233,10 @@ stored as `{arn, name}` rather than the CLI's `{arn, profile_name}`.
 `kiro-auth-token.json` on every access‑token refresh (the new `accessToken` is written
 with `expiresAt` set to the write moment), and its **refresh token does not rotate** —
 identical to the CLI. So a freshly minted token written while the IDE is idle is picked
-up on its next refresh; renew with the IDE not mid‑refresh. A from‑scratch login is
+up on its next refresh; renew with the IDE not mid‑refresh. When the token is
+refreshed in the background this way, the IDE can still show a **"Reconnect?"** popup for
+the session it considered lapsed; it can simply be closed — no reconnect or sign‑in is
+needed, because the fresh token is already in place. A from‑scratch login is
 reproducible too: the registration filename is a deterministic
 `sha1(JSON.stringify({startUrl}))` (verified against the live file), so the tool writes
 the registration, token, and `kiro-connection.json` descriptor the IDE expects.
