@@ -96,6 +96,9 @@ class StoreSession(ABC):
     #: The scopes to register when minting from scratch (no stored token/registration
     #: to copy them from): that app's own fixed set (`CLI_SCOPES` / `IDE_SCOPES`).
     default_scopes: tuple[str, ...] = CLI_SCOPES
+    #: Human name of the app that owns this store, for per-app log lines (e.g. the
+    #: "restart it for the profile change to take effect" warning).
+    app_label: str = 'Kiro'
 
     @abstractmethod
     def read_token(
@@ -224,6 +227,8 @@ class KiroCliSession(StoreSession):
     ``profile`` is a JSON value in the ``state`` table. The CLI's on-disk shape *is*
     the tool's canonical model, so no field mapping is needed here.
     """
+
+    app_label = 'Kiro CLI'
 
     def __init__(
         self,
@@ -469,6 +474,7 @@ class KiroIdeSession(StoreSession):
     URL - exactly the PKCE recovery the CLI backend already does.
     """
 
+    app_label = 'Kiro IDE'
     default_scopes = IDE_SCOPES
 
     def __init__(

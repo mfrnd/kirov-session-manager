@@ -143,9 +143,11 @@ class Config:
     start_url: str = ''
     # OAuth scopes are deliberately NOT configurable: each Kiro app registers a fixed
     # set, so they are constants of the store backends (stores.CLI_SCOPES / IDE_SCOPES).
-    #: Pin a specific Q Developer profile ARN (env: KIRO_PROFILE_ARN). Only matters
-    #: when the account exposes multiple profiles and kiro-cli has none stored yet;
-    #: empty -> use the single available one, or the first with a warning.
+    #: Pin a specific Q Developer profile, by ARN or by profile name (env:
+    #: KIRO_PROFILE_ARN). The pin wins in every selected store: a store holding a
+    #: different profile is switched to it (with a warning that a running Kiro may need
+    #: a restart), checked on every renew cycle, including skipped ones. Empty -> keep a
+    #: stored profile, else use the single available one, or the first with a warning.
     profile_arn: str = ''
     #: Diagnostic screenshot target. It can show account details, so it lives in the
     #: tool's own data directory rather than the (shared, predictable) working directory.

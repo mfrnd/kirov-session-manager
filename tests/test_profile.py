@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from kirov_session_manager import session, stores
+from kirov_session_manager.config import Config
 
 P1 = {'arn': 'arn:aws:codewhisperer:eu-central-1:111:profile/AAA', 'profileName': 'Prof-A'}
 P2 = {'arn': 'arn:aws:codewhisperer:eu-central-1:222:profile/BBB', 'profileName': 'Prof-B'}
@@ -75,6 +76,34 @@ def test_select_profile_multiple_falls_back_to_first(
     assert P2['arn'] in msg
     assert 'using (default)' in msg
     assert '--profile-arn' in msg
+
+
+def test_select_profile_pin_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session.CONFIG, 'profile_arn', 'Prof-B')
+    assert session._select_profile([P1, P2]) == P2
+
+
+def test_ensure_profile_pin_overrides_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    written: list[dict[str, str]] = []
+
+    class FakeStore:
+        app_label = 'Kiro Test'
+
+        def read_profile(self) -> dict[str, str]:
+            return {'arn': P1['arn'], 'profile_name': 'Prof-A'}
+
+        def write_profile(self, profile: dict[str, str]) -> None:
+            written.append(profile)
+
+    monkeypatch.setattr(session, '_list_available_profiles', lambda *_: [P1, P2])
+    monkeypatch.setattr(session.CONFIG, 'profile_arn', 'Prof-B')
+    session._ensure_profile('tok', 'eu-central-1', FakeStore())  # type: ignore[arg-type]
+    assert written == [{'arn': P2['arn'], 'profile_name': 'Prof-B'}]
+
+    written.clear()
+    monkeypatch.setattr(session.CONFIG, 'profile_arn', 'nope')
+    session._ensure_profile('tok', 'eu-central-1', FakeStore())  # type: ignore[arg-type]
+    assert written == []
 
 
 def test_select_profile_pin_not_found_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -163,3 +192,88 @@ def test_status_shows_profile(
     session.log.setLevel(logging.INFO)
     session.cmd_status(argparse.Namespace(no_probe=True))
     assert 'kiro profile' in buf.getvalue()
+
+
+def test_profile_change_warns_per_store_with_restart_hint(
+    kiro_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Replacing a stored profile warns once per store, naming that store's app and
+    saying a running instance may need a restart."""
+    monkeypatch.setattr(session, '_list_available_profiles', lambda *_: [P1, P2])
+    monkeypatch.setattr(session.CONFIG, 'profile_arn', P2['arn'])
+    ide_cfg = Config(
+        ide_token_file=kiro_env.tmp / 'ide' / 'kiro-auth-token.json',
+        ide_profile_file=kiro_env.tmp / 'ide' / 'profile.json',
+    )
+    with stores.KiroIdeStore(ide_cfg).open() as ide:
+        ide.write_profile({'arn': P1['arn'], 'profile_name': 'Prof-A'})
+    with caplog.at_level(logging.WARNING):
+        with stores.KiroCliStore(session.CONFIG).open() as cli:  # holds SAMPLE_PROFILE
+            session._ensure_profile('tok', 'eu-central-1', cli)
+            assert cli.read_profile() == {'arn': P2['arn'], 'profile_name': 'Prof-B'}
+        with stores.KiroIdeStore(ide_cfg).open() as ide:
+            session._ensure_profile('tok', 'eu-central-1', ide)
+            assert ide.read_profile() == {'arn': P2['arn'], 'profile_name': 'Prof-B'}
+    changes = [r.getMessage() for r in caplog.records if 'profile changed' in r.getMessage()]
+    assert len(changes) == 2  # noqa: PLR2004 -- one warning per store
+    assert changes[0].startswith('Kiro CLI:')
+    assert changes[1].startswith('Kiro IDE:')
+    assert all('restarted for the profile change to take effect' in m for m in changes)
+    assert all(P2['arn'] in m for m in changes)
+
+
+def test_first_profile_is_not_reported_as_a_change(
+    kiro_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from conftest import SAMPLE_REG, SAMPLE_TOKEN, write_store  # noqa: PLC0415
+
+    write_store(kiro_env.db, dict(SAMPLE_TOKEN), dict(SAMPLE_REG), profile=None)
+    monkeypatch.setattr(session, '_list_available_profiles', lambda *_: [P1])
+    with caplog.at_level(logging.INFO), stores.KiroCliStore(session.CONFIG).open() as cli:
+        session._ensure_profile('tok', 'eu-central-1', cli)
+    assert 'profile changed' not in caplog.text
+    assert 'Kiro CLI: established Q Developer profile' in caplog.text
+
+
+def test_same_profile_is_not_rewritten_or_reported(
+    kiro_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def boom(*_a: object) -> list[dict[str, str]]:
+        raise AssertionError('no lookup when the stored profile already matches the pin')
+
+    monkeypatch.setattr(session, '_list_available_profiles', boom)
+    monkeypatch.setattr(session.CONFIG, 'profile_arn', 'SampleProfile')  # pin by name = stored one
+    with caplog.at_level(logging.INFO), stores.KiroCliStore(session.CONFIG).open() as cli:
+        session._ensure_profile('tok', 'eu-central-1', cli)
+    assert 'profile' not in caplog.text
+
+
+def test_skipped_cycle_still_applies_a_changed_pin(
+    kiro_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The check-expiry gate skipping a cycle must not leave a changed pin unapplied."""
+    import datetime  # noqa: PLC0415
+
+    from conftest import SAMPLE_REG, SAMPLE_TOKEN, write_store  # noqa: PLC0415
+
+    now = datetime.datetime.now(datetime.UTC)
+    token = dict(SAMPLE_TOKEN, expires_at=(now + datetime.timedelta(hours=1)).isoformat())
+    write_store(kiro_env.db, token, dict(SAMPLE_REG))
+    session._record_refresh_mint('refresh-A', now)
+    monkeypatch.setattr(session, '_list_available_profiles', lambda *_: [P1, P2])
+    monkeypatch.setattr(session.CONFIG, 'profile_arn', P2['arn'])
+    args = argparse.Namespace(check_expiry=30, headed=False, schedule=None)
+    with caplog.at_level(logging.WARNING):
+        assert session.run_once(args) == 0
+    with stores.KiroCliStore(session.CONFIG).open() as cli:
+        assert cli.read_profile() == {'arn': P2['arn'], 'profile_name': 'Prof-B'}
+        assert cli.read_token()['refresh_token'] == 'refresh-A'  # noqa: S105 -- no renewal happened
+    assert 'Kiro CLI: Q Developer profile changed' in caplog.text

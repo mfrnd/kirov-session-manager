@@ -486,6 +486,24 @@ def _list_available_profiles(
     return profiles
 
 
+def _profile_matches_pin(
+    profile: dict[str, str],
+    name_key: str,
+) -> bool:
+    """Whether `profile` is the one the ``--profile-arn`` / ``KIRO_PROFILE_ARN`` pin names.
+
+    The single place the pin is interpreted: it may be given as the profile's ARN or as
+    its profile name. Callers pass which key holds the name, because the API
+    (``profileName``) and the canonical store model (``profile_name``) differ.
+
+    :param profile: A profile from the API or from a store.
+    :param name_key: The key holding the profile's name in `profile`.
+    :return: ``True`` if a pin is set and names this profile.
+    """
+    pin = CONFIG.profile_arn
+    return bool(pin) and pin in (profile.get('arn'), profile.get(name_key))
+
+
 def _select_profile(
     profiles: list[dict[str, str]],
 ) -> dict[str, str] | None:
@@ -497,7 +515,7 @@ def _select_profile(
     """
     if CONFIG.profile_arn:
         for p in profiles:
-            if p.get('arn') == CONFIG.profile_arn:
+            if _profile_matches_pin(p, 'profileName'):
                 return p
         log.warning(
             '--profile-arn / KIRO_PROFILE_ARN=%s is not among the available profiles; falling back.',
@@ -528,22 +546,34 @@ def _ensure_profile(
     region: str,
     store: StoreSession,
 ) -> None:
-    """Ensure kiro-cli has a Q Developer profile stored so chat requests carry a
-    profileArn.
+    """Make the store's Q Developer profile match what it should be, so chat requests
+    carry the right profileArn.
 
-    kiro-cli establishes this at ``login`` and wipes it at ``logout``; after a
-    logout our renewal mints a token but leaves no profile, so every chat request
-    fails 'profileArn is required'. This replicates kiro-cli's resolution
-    (ListAvailableProfiles -> store under the backend's profile record). Best-effort:
-    a failure here never fails the (already successful) token renewal, and an
-    existing selection is left untouched.
+    Two cases need work; every other one returns without a network call:
+      * no profile is stored -- kiro-cli wipes it at ``logout``, and a freshly minted
+        login has none, so every chat request would fail 'profileArn is required';
+      * a ``--profile-arn`` / ``KIRO_PROFILE_ARN`` pin (ARN or profile name) names a
+        different profile than the one stored -- the pin is an explicit choice and wins.
+    The profiles are resolved the way kiro-cli does (ListAvailableProfiles), and the
+    chosen one is written in the store's own shape.
 
-    :param access_token: The freshly minted bearer access token.
+    When a profile that was already stored is REPLACED, a warning names the app (each
+    store gets its own) and says a running instance may need a restart: the Kiro CLI
+    and IDE read the profile when they start, so a running one keeps sending the old
+    profileArn until it is restarted.
+
+    Best-effort: a failure here never fails the (already successful) renewal. A pin
+    that matches none of the available profiles never replaces a stored profile with
+    an arbitrary default.
+
+    :param access_token: A valid bearer access token for this store's session.
     :param region: The session region hosting the Q Developer endpoint.
     :param store: The open store session to read/write the profile through.
     """
-    if store.read_profile() is not None:
-        return  # kiro-cli / the user already selected one -- leave it
+    app = store.app_label
+    existing = store.read_profile()
+    if existing is not None and (not CONFIG.profile_arn or _profile_matches_pin(existing, 'profile_name')):
+        return  # already selected and not contradicting an explicit pin -- leave it
     try:
         profiles = _list_available_profiles(access_token, region)
     except (
@@ -556,24 +586,40 @@ def _ensure_profile(
         ConfigurationError,
     ) as e:
         log.warning(
-            'could not list Q Developer profiles (%s); kiro-cli chat may fail with '
-            "'profileArn is required' -- run `kiro-cli login` if so.",
+            "%s: could not list Q Developer profiles (%s); chat may fail with 'profileArn is required' "
+            'or keep using the previously stored profile.',
+            app,
             e,
         )
         return
     chosen = _select_profile(profiles)
     if chosen is None:
         log.warning(
-            "no Q Developer profile available for this token; kiro-cli chat will fail with 'profileArn "
+            "%s: no Q Developer profile available for this token; chat will fail with 'profileArn "
             "is required'. Check the IAM Identity Center assignment.",
+            app,
         )
         return
+    if existing is not None and not _profile_matches_pin(chosen, 'profileName'):
+        return  # the pin matched nothing; don't replace the stored profile with an arbitrary default
     try:
         store.write_profile({'arn': chosen['arn'], 'profile_name': chosen.get('profileName', '')})
     except DbWriteError as e:
-        log.warning('could not store the Q Developer profile: %s', e)
+        log.warning('%s: could not store the Q Developer profile: %s', app, e)
         return
-    log.info('established Q Developer profile for kiro-cli: %s (%s)', chosen.get('profileName'), chosen['arn'])
+    if existing is not None and existing.get('arn') != chosen['arn']:
+        log.warning(
+            '%s: Q Developer profile changed from %s (%s) to %s (%s). A %s that is already running may need '
+            'to be restarted for the profile change to take effect.',
+            app,
+            existing.get('profile_name') or '?',
+            existing.get('arn'),
+            chosen.get('profileName') or '?',
+            chosen['arn'],
+            app,
+        )
+        return
+    log.info('%s: established Q Developer profile %s (%s)', app, chosen.get('profileName'), chosen['arn'])
 
 
 @contextlib.contextmanager
@@ -2194,8 +2240,9 @@ def parse_args(
         metavar='ARN',
         default=None,
         help=(
-            'Pin the Q Developer profile to store when kiro-cli has none and the '
-            'account exposes several (env KIRO_PROFILE_ARN).'
+            'Pin the Q Developer profile (ARN or profile name) for every selected store; a store '
+            'holding a different one is switched, with a warning to restart a running Kiro '
+            '(env KIRO_PROFILE_ARN).'
         ),
     )
 
@@ -2364,6 +2411,10 @@ def _check_expiry_gate(
             args.check_expiry,
             (access_remaining or 0) // 60,
         )
+        # A skipped cycle must still honour a changed --profile-arn pin (and restore a
+        # wiped profile); the stored access token is valid, and nothing is called
+        # unless the profile actually needs work.
+        _ensure_profile(token['access_token'], region, store)
         return True
     if not (old_refresh and reg.get('client_id') and reg.get('client_secret')):
         log.info(

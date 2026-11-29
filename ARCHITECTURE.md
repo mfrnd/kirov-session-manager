@@ -381,11 +381,21 @@ and remaps it to `ProfileNotReadyError` (expired SSO session → exit 8, "re-run
 **Q Developer profile resolution.** `_ensure_profile` runs after each mint to restore
 the profile kiro-cli attaches as `profileArn` to every chat request (a `kiro-cli logout`
 wipes it, so a PKCE renewal must restore it or chat fails with `profileArn is required`).
-It skips when one is already stored (`_stored_profile`), otherwise lists the entitled
-profiles (`_list_available_profiles` — bearer‑authed `ListAvailableProfiles`, paginated,
-in the token's own region), picks one (`_select_profile` — the `KIRO_PROFILE_ARN` pin,
-else the sole profile, else the first with a warning), and writes it to the `state` table
-in the shape kiro-cli reads. Best‑effort: any HTTP/parse failure logs a warning and never
+It does nothing when the stored profile is fine. It acts when **no** profile is stored,
+or when a `--profile-arn` / `KIRO_PROFILE_ARN` pin (an ARN **or** a profile name,
+interpreted in one place, `_profile_matches_pin`) names a different one. It then lists
+the entitled profiles (`_list_available_profiles` — bearer‑authed `ListAvailableProfiles`,
+paginated, in the token's own region), picks one (`_select_profile` — the pin, else the
+sole profile, else the first with a warning), and writes it in the store's own shape.
+The pin wins over an existing selection in **every** selected store. A pin that
+matches none of the available profiles never replaces a stored profile with an
+arbitrary default. Replacing a stored profile logs **one warning per store**, naming
+the app (`StoreSession.app_label`, "Kiro CLI" / "Kiro IDE"), the old and the new
+profile, and that a running CLI or IDE may need to be **restarted** for the change to
+take effect, because both read the profile at startup. The check also runs on cycles
+the `--check-expiry` gate skips (using the still‑valid stored access token), so a
+changed pin takes effect on the next poll rather than at the next renewal. Best‑effort:
+any HTTP/parse failure logs a warning and never
 fails the renewal.
 
 **Errors & retryability.** `ApplicationError` (+ subclasses) is the base for expected
@@ -618,7 +628,7 @@ The remaining two only affect a renewal (nothing else reads them), so they are
 | `KIRO_START_URL` | `--start-url` (global) | IdC start URL (self‑heal fallback) | *(required when absent from the store)* |
 | `KIRO_BROWSER` | `--browser` (global) | Playwright browser channel for the dedicated profile (chrome / msedge / …); msedge is the PRT‑capable browser on Linux | `chrome` |
 | `KIRO_REFRESH_TTL_HOURS` | `--refresh-ttl-hours` (renew) | The org's IdC session duration — the refresh token's lifetime from mint | `8` |
-| `KIRO_PROFILE_ARN` | `--profile-arn` (renew) | Pin a specific Q Developer profile ARN (only consulted when kiro-cli has none stored and the account exposes several); empty → the sole profile, or the first with a warning | *(empty)* |
+| `KIRO_PROFILE_ARN` | `--profile-arn` (renew) | Pin the Q Developer profile by ARN or profile name. It wins in every selected store: a store holding a different profile is switched (one warning per store: restart a running CLI/IDE). Applied on every cycle, including skipped ones. Empty → keep a stored profile, else the sole one, or the first with a warning | *(empty)* |
 
 The store's own values are always preferred for region and start URL; those two
 settings (env or flag) matter only when the store was wiped (post‑logout) or never
