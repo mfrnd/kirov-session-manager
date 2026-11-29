@@ -12,11 +12,13 @@ ignorePaths:
   - '*.png'
   - .venv/**
   - uv.lock
+  - LICENSE
   - sched.log*
   - sched.out*
 words:
   # project / tooling jargon
   - automatable
+  - autonumber
   - autouse
   - delenv
   - Forcelist
@@ -47,6 +49,7 @@ words:
   - isort
   - Intune
   - mccabe
+  - mfrnd
   - pycodestyle
   - pylint
   - pyupgrade

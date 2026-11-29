@@ -3,6 +3,7 @@ name = "kirov-session-manager"
 version = "0.1.0"
 description = "Keep an AWS Kiro CLI SSO-OIDC session alive: mint fresh refresh tokens hands-off via a dedicated Chrome profile"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "boto3>=1.43.53",

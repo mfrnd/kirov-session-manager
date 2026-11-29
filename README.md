@@ -48,7 +48,11 @@ sequential, so the two never contend for the browser.
 
 ## Requirements
 
-- **Windows** — the tool reads Kiro's auth store under `%LOCALAPPDATA%\Kiro-Cli\`.
+- **Windows** (the only tested platform) — or Linux/WSL, with caveats. Store locations
+  are resolved per-OS (Kiro CLI under `%LOCALAPPDATA%\Kiro-Cli\` / `~/.local/share/kiro-cli/`,
+  Kiro IDE SSO token cache under `~/.aws/sso/cache/` on both), and the code runs on
+  Linux, but a live renewal there is **untested and expected to fail** — see
+  [SSO on Linux / WSL](#sso-on-linux--wsl).
 - **Python 3.12 or newer** (installed below).
 - **[uv](https://docs.astral.sh/uv/)** — the Python/dependency manager this project
   uses. It can also install Python.
@@ -298,6 +302,11 @@ The Kiro CLI auth database path and schema are unchanged.
 
 ## SSO on Linux / WSL
 
+> **⚠️ Not tested — expected to fail.** Only **Windows** is verified end to end. The
+> tool is cross-platform *in code* (the test suite passes under WSL), but a real
+> renewal on Linux or WSL has **not** been tested and will most likely fail for the
+> reasons below. Treat Linux/WSL support as best-effort and unproven.
+
 The tool itself is cross-platform: it resolves the per-OS store locations, reads and
 writes them, and makes the SSO-OIDC calls the same way on Linux as on Windows (the
 full test suite passes under WSL). What is **not** portable is the hands-off browser
@@ -342,8 +351,7 @@ npx -y cspell --no-progress .
 
 ## License
 
-No license is included yet. Add an organization-approved open-source license before
-publishing; without one, the repository is source-available but not open source.
+Released under the [MIT License](LICENSE) — © 2026 mfrnd.
 
 ## More
 

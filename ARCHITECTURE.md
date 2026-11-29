@@ -18,6 +18,28 @@ The code is split across `src/kirov_session_manager/`: `session.py` (the renewal
 engine, flows, CLI), `stores.py` (the `AuthStore` backends), `config.py`, `misc.py`
 and `exceptions.py`.
 
+### Architecture at a glance
+
+High level: one renewal engine drives the shared browser/OIDC machinery and writes
+through an `AuthStore`, of which there are two backends (details in §4.2).
+
+```mermaid
+flowchart TD
+    cli["CLI — main / parse_args<br/>(--no-cli / --no-ide)"] --> engine["renewal engine<br/>run_once → _renew_cycle (session.py)"]
+    engine --> browser["dedicated Chrome profile<br/>+ consent automation (Playwright)"]
+    engine --> oidc["SSO‑OIDC bootstrap calls<br/>(boto3, unsigned)"]
+    engine --> store["AuthStore / StoreSession<br/>(stores.py)"]
+    store --> cliStore["KiroCliStore"]
+    store --> ideStore["KiroIdeStore"]
+    cliStore --> cliDisk[("Kiro CLI<br/>SQLite auth_kv / state")]
+    ideStore --> ideDisk[("Kiro IDE<br/>AWS SSO token cache JSON")]
+    browser --> idp["IAM Identity Center → Entra IdP"]
+    oidc --> idp
+```
+
+The dedicated Chrome profile and its SSO login are **shared** across stores, so only
+the storage layer differs between them.
+
 ---
 
 ## 1. Problem & motivation
@@ -40,6 +62,83 @@ The critical finding that motivates this tool:
 Extending a session **beyond** that ceiling requires a **fresh
 authorization** (device or authorization‑code flow), which mints a brand‑new refresh
 token. This tool automates that fresh authorization so it can run unattended.
+
+### 1.1 Token process flow
+
+Each renewal cycle makes one decision from the two token clocks. The cheap paths avoid
+the browser entirely; only an exhausted (or untracked) refresh token triggers a fresh
+authorization, which is the only thing that mints a **new** refresh token:
+
+```mermaid
+flowchart TD
+    start(["renew cycle (per selected store)"]) --> gate{"--check-expiry set and<br/>refresh token still outside the window?"}
+    gate -->|"no gate / refresh token near its ceiling / untracked / logged out"| browser
+    gate -->|"yes, refresh token healthy"| acc{"access token survives<br/>to the next cycle?"}
+    acc -->|yes| skip(["skip — nothing minted"])
+    acc -->|no| grant["refresh_token grant (no browser)"]
+    grant --> same["new access token,<br/>SAME refresh token (does not rotate)"]
+    same --> writeA["write token + verify"] --> ensureA["ensure Q Developer profile"] --> doneA(["done"])
+
+    browser["fresh browser authorization in the dedicated Chrome profile"] --> which{"client registration present?"}
+    which -->|yes| dev["device‑authorization flow<br/>(reuse the existing client)"]
+    which -->|"no (logged out / fresh)"| pkce["PKCE authorization‑code flow<br/>(register a new client the store's way)"]
+    dev --> mint["mint a BRAND‑NEW refresh + access token"]
+    pkce --> mint
+    mint --> writeB["write token (+ registration) + verify"] --> track["track this token's refresh expiry (sidecar, keyed by fingerprint)"] --> ensureB["ensure Q Developer profile"] --> doneB(["done"])
+```
+
+The two write paths are identical across stores: the engine writes through the
+store's `StoreSession` and re‑reads to verify (§4.2).
+
+### 1.2 Renewal sequence (message sequence chart)
+
+The same renewal, as the messages exchanged between the actors and the tokens that
+move. The **Kiro store** lane is deliberately one abstract participant standing in for
+*either* the CLI or the IDE store — the sequence is identical for both; only the
+on‑disk shape behind that lane differs (§2, §4.2):
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as ksm engine
+    participant K as Kiro store (CLI or IDE)
+    participant B as Dedicated Chrome profile (shared SSO session)
+    participant O as AWS SSO-OIDC / Entra IdP
+
+    Note over S,K: for each selected store, only if that app is installed
+    S->>K: read token + registration + profile
+    K-->>S: refresh token, access token, client_id/secret (or none)
+
+    alt refresh token healthy and access token outlives the window
+        S-->>S: skip — nothing minted
+    else only the access token is near expiry
+        S->>O: create-token (refresh_token grant: client + refresh token)
+        O-->>S: new access token (SAME refresh token — it never rotates)
+        S->>K: write token, then re-read to verify
+    else refresh token exhausted / untracked / logged out
+        Note over S,B: ensure the shared SSO session (silent, device PRT) once
+        alt client registration present
+            S->>O: start device authorization
+            O-->>S: device code + verification URL
+            S->>B: open URL, click consent
+            B->>O: SSO cookies authorize the device
+            S->>O: poll create-token (device_code grant)
+        else no registration (fresh login)
+            S->>O: register public PKCE client
+            O-->>S: client_id + client_secret
+            S->>B: open /authorize, click consent
+            B-->>S: authorization code (loopback)
+            S->>O: create-token (authorization_code grant)
+        end
+        O-->>S: BRAND-NEW refresh token + access token
+        S->>K: write registration + token, then re-read to verify
+        S->>S: track this token's refresh expiry (sidecar, keyed by fingerprint)
+    end
+
+    S->>O: ListAvailableProfiles (bearer)
+    O-->>S: entitled Q Developer profiles
+    S->>K: ensure profileArn is stored (so chat works)
+```
 
 ---
 
@@ -547,7 +646,10 @@ the IDE userData under `%APPDATA%\Kiro` or `~/.config/Kiro`, this tool's own dat
 `%LOCALAPPDATA%\…` or `$XDG_DATA_HOME/…`; the IDE SSO token stays under `~/.aws` on
 both. The one Windows‑only path (the `winreg` force‑install lookup) is guarded by
 `sys.platform` so it is a no‑op — and type‑checks — off Windows. The full gate suite
-passes on Windows and under WSL (Ubuntu).
+passes on Windows and under WSL (Ubuntu). **Only Windows is tested end to end**,
+though: a live renewal on Linux/WSL is **untested and expected to fail**, because the
+browser consent is not portable to WSL (no managed‑device PRT there) — see the
+README's "SSO on Linux / WSL".
 
 **Browser exclusion.** Multi‑store runs are **sequential** — `run_once`'s loop opens
 the dedicated profile, runs one store's flow, and tears the context down before the
