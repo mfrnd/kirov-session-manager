@@ -97,16 +97,17 @@ def test_list_available_profiles_paginates(monkeypatch: pytest.MonkeyPatch) -> N
         def __exit__(self, *exc: object) -> None:
             return None
 
-        def read(self) -> bytes:
+        def read(self, _size: int = -1) -> bytes:
             return json.dumps(next(pages)).encode()
 
     calls: list[str] = []
 
-    def fake_urlopen(req: object, timeout: float = 0) -> FakeResp:
-        calls.append(getattr(req, 'full_url', ''))
-        return FakeResp()
+    class FakeOpener:
+        def open(self, req: object, timeout: float = 0) -> FakeResp:
+            calls.append(getattr(req, 'full_url', ''))
+            return FakeResp()
 
-    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    monkeypatch.setattr(session, '_NO_REDIRECT_OPENER', FakeOpener())
     profiles = session._list_available_profiles('tok', 'eu-central-1')
     assert profiles == [P1, P2]
     assert calls and 'q.eu-central-1.amazonaws.com' in calls[0]

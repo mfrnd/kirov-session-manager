@@ -79,7 +79,11 @@ data / SSO-instance settings are global and precede the subcommand (--cli-db, --
 --refresh-profile, --region, --start-url), while --refresh-ttl-hours and
 --profile-arn are renew-scoped (they only affect a renewal).
 Run with the Kiro CLI closed so it does not lock the sqlite auth store.
-Secrets are never logged. Exit codes: 0 = success, non-zero = failure.
+At the default log level secrets are never logged (only fingerprints and lengths).
+`-v` is a debugging switch for authentication problems: at DEBUG, botocore logs full
+request and response bodies, which include client secrets, codes and tokens. That is
+deliberate and useful when diagnosing auth failures; treat verbose output as secret.
+Exit codes: 0 = success, non-zero = failure.
 """
 
 from __future__ import annotations
@@ -131,11 +135,13 @@ from kirov_session_manager.exceptions import (
     VerificationError,
 )
 from kirov_session_manager.misc import (
+    atomic_write_json,
     configure_logging,
-    free_port,
     log_expected_failure,
     parse_expiry,
+    require_https,
     sha12,
+    validate_region,
 )
 from kirov_session_manager.stores import (
     TOKEN_KEY,
@@ -159,6 +165,7 @@ log = logging.getLogger(__name__)
 Q_ENDPOINT = 'https://q.{region}.amazonaws.com/'
 Q_LIST_PROFILES_TARGET = 'AmazonCodeWhispererService.ListAvailableProfiles'
 MAX_PROFILE_PAGES = 20  # pagination safety cap for ListAvailableProfiles
+MAX_PROFILE_RESPONSE_BYTES = 1_000_000  # ListAvailableProfiles replies are tiny; refuse anything absurd
 #: The process-wide configuration: defaults -> KIRO_* env vars -> CLI args (main()).
 CONFIG = Config.from_env()
 # The labels quoted below are verbatim from observed live pages (German display
@@ -331,11 +338,26 @@ def _record_refresh_mint(
         'ttl_hours': CONFIG.refresh_ttl_hours,
     }
     try:
-        CONFIG.state_file.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG.state_file.write_text(json.dumps(state, indent=2), encoding='utf-8')
+        atomic_write_json(CONFIG.state_file, state)
         log.info('refresh-token expiry tracked: %s (ttl %.1f h)', state['expires_at'], CONFIG.refresh_ttl_hours)
     except OSError as e:
         log.warning('could not write refresh-token state %s: %s (next cold start will re-mint)', CONFIG.state_file, e)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect.
+
+    `urllib` forwards the ``Authorization`` header across a redirect to another host.
+    The Q Developer endpoint never legitimately redirects, so a redirect is treated as
+    an error instead of being followed with a bearer token attached.
+    """
+
+    def redirect_request(self, *_a: object, **_k: object) -> None:
+        """Decline to build a follow-up request (urllib then raises `HTTPError`)."""
+        return
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _list_available_profiles(
@@ -348,8 +370,11 @@ def _list_available_profiles(
     :param access_token: The bearer access token.
     :param region: AWS region hosting the Q Developer endpoint (the session region).
     :return: The available profiles, each with ``arn`` / ``profileName``.
+    :raises ConfigurationError: `region` is not a valid region name (it is placed in
+        the URL the bearer token is sent to).
+    :raises ValueError: The reply is not valid JSON or is implausibly large.
     """
-    url = Q_ENDPOINT.format(region=region)
+    url = Q_ENDPOINT.format(region=validate_region(region))
     profiles: list[dict[str, str]] = []
     next_token: str | None = None
     for _ in range(MAX_PROFILE_PAGES):
@@ -364,8 +389,11 @@ def _list_available_profiles(
                 'Authorization': f'Bearer {access_token}',
             },
         )
-        with urllib.request.urlopen(req, timeout=CONFIG.profile_api_timeout_seconds) as resp:  # noqa: S310
-            data: dict[str, Any] = json.loads(resp.read())
+        with _NO_REDIRECT_OPENER.open(req, timeout=CONFIG.profile_api_timeout_seconds) as resp:
+            body = resp.read(MAX_PROFILE_RESPONSE_BYTES + 1)
+        if len(body) > MAX_PROFILE_RESPONSE_BYTES:
+            raise ValueError('ListAvailableProfiles reply is implausibly large')
+        data: dict[str, Any] = json.loads(body)
         profiles.extend(data.get('profiles', []))
         next_token = data.get('nextToken')
         if not next_token:
@@ -433,7 +461,7 @@ def _ensure_profile(
         return  # kiro-cli / the user already selected one -- leave it
     try:
         profiles = _list_available_profiles(access_token, region)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, ConfigurationError) as e:
         log.warning(
             'could not list Q Developer profiles (%s); kiro-cli chat may fail with '
             "'profileArn is required' -- run `kiro-cli login` if so.",
@@ -477,8 +505,8 @@ def load_rows() -> dict[str, str]:
 
     :return: The ``auth_kv`` table as a key -> value dict.
     """
-    with open_store() as (_, rows):
-        return rows
+    with KiroCliStore(CONFIG).open(read_only=True) as sess:
+        return sess.rows
 
 
 def _launch(
@@ -705,19 +733,43 @@ def _profile_established() -> bool:
     return CONFIG.ded_profile.is_dir() and any(CONFIG.ded_profile.iterdir())
 
 
+#: What marks a directory as a Chrome user-data dir. `_wipe_profile` refuses to delete
+#: a non-empty directory that has none of these, so a mistyped ``--refresh-profile``
+#: cannot turn ``setup --reset`` into "delete this folder".
+_CHROME_PROFILE_MARKERS = ('Default', 'Local State')
+
+
 def _wipe_profile(
     reason: str,
 ) -> None:
     """Delete the dedicated Chrome profile.
 
+    Deletion is guarded: the path must not be a filesystem root or the user's home
+    directory, and a non-empty directory must look like a Chrome profile
+    (`_CHROME_PROFILE_MARKERS`). The location is user-configurable
+    (``--refresh-profile`` / ``KIRO_REFRESH_PROFILE``), so it is not trusted blindly.
+
     :param reason: Why it is being wiped (logged, so the user sees the cause).
-    :raises ProfileWipeError: A browser still holds files in the profile.
+    :raises ProfileWipeError: The path is unsafe to delete, or a browser still holds
+        files in the profile.
     """
-    if not CONFIG.ded_profile.exists():
+    profile = CONFIG.ded_profile
+    if not profile.exists():
         return
-    log.info('wiping the dedicated profile at %s (%s)', CONFIG.ded_profile, reason)
+    resolved = profile.resolve()
+    if resolved == Path(resolved.anchor) or resolved == Path.home().resolve():
+        raise ProfileWipeError(f'refusing to wipe {resolved}: it is a filesystem root or your home directory.')
+    if profile.is_symlink() or (
+        any(resolved.iterdir()) and not any((resolved / marker).exists() for marker in _CHROME_PROFILE_MARKERS)
+    ):
+        raise ProfileWipeError(
+            f'refusing to wipe {resolved}: it does not look like a Chrome profile directory '
+            f'(no {" / ".join(_CHROME_PROFILE_MARKERS)}). Check --refresh-profile / KIRO_REFRESH_PROFILE, '
+            f'or delete the folder yourself.'
+        )
+    log.info('wiping the dedicated profile at %s (%s)', profile, reason)
     try:
-        shutil.rmtree(CONFIG.ded_profile)
+        shutil.rmtree(profile)
     except OSError as e:
         raise ProfileWipeError(
             f'could not wipe the dedicated profile: {e}\n'
@@ -1363,9 +1415,10 @@ def approve_in_dedicated(
 
             # Could not confirm -- capture a screenshot to diagnose.
             try:
+                CONFIG.debug_shot.parent.mkdir(parents=True, exist_ok=True)
                 page.screenshot(path=str(CONFIG.debug_shot))
                 log.warning('could NOT confirm approval; saved screenshot -> %s', CONFIG.debug_shot)
-            except PWError as e:
+            except (PWError, OSError) as e:
                 log.debug('could not save diagnostic screenshot: %s', e)
             return 'UNKNOWN'  # noqa: TRY300
         except PWError as e:
@@ -1384,6 +1437,67 @@ def approve_in_dedicated(
         finally:
             with contextlib.suppress(PWError):
                 ctx.close()
+
+
+@contextlib.contextmanager
+def _loopback_callback(
+    state: str,
+) -> Generator[tuple[str, dict[str, str]]]:
+    """Serve the PKCE redirect target on a loopback port, for the duration of the block.
+
+    The server is bound to an OS-assigned port BEFORE the redirect URI is chosen (so
+    there is no window in which another process can take the port), and it answers
+    until the block exits, when it is shut down and its socket closed -- on every
+    path, so a failed attempt cannot leak a port or a thread into a long-running
+    scheduler. Only ``GET /oauth/callback`` carrying the expected ``state`` is
+    accepted; anything else (a stray request, a favicon fetch, another local
+    process probing the port) gets a 404 and is ignored, so it can neither consume
+    the one real redirect nor inject a code.
+
+    :param state: The OAuth ``state`` value the redirect must carry.
+    :return: Context manager yielding ``(redirect_uri, captured)``; ``captured`` is
+        filled with the redirect's query parameters once a valid redirect arrives.
+    :raises TokenError: No loopback port could be bound.
+    """
+    captured: dict[str, str] = {}
+
+    class _CB(http.server.BaseHTTPRequestHandler):
+        def do_GET(
+            self,
+        ) -> None:
+            """Capture the OAuth redirect's query params into ``captured``."""
+            parsed = urllib.parse.urlparse(self.path)
+            query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            if parsed.path != '/oauth/callback' or not secrets.compare_digest(
+                query.get('state', '').encode(), state.encode()
+            ):
+                self.send_error(404)
+                return
+            captured.update(query)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.end_headers()
+            self.wfile.write(b'<html><body><h3>Kiro session renewed. This tab can be closed.</h3></body></html>')
+
+        def log_message(self, *a: object, **b: object) -> None:
+            """Suppress the default HTTP-server console logging.
+
+            :param a: Ignored positional args of the base implementation.
+            :param b: Ignored keyword args of the base implementation.
+            """
+
+    try:
+        srv = http.server.HTTPServer(('127.0.0.1', 0), _CB)
+    except OSError as e:
+        raise TokenError(f'could not open a loopback port for the PKCE redirect: {e}') from e
+    thread = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True)
+    thread.start()
+    try:
+        yield f'http://127.0.0.1:{srv.server_port}/oauth/callback', captured
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
 
 
 def pkce_login(  # noqa: PLR0915 -- one linear OAuth flow; splitting hurts traceability
@@ -1408,111 +1522,90 @@ def pkce_login(  # noqa: PLR0915 -- one linear OAuth flow; splitting hurts trace
     from playwright.sync_api import Error as PWError  # noqa: PLC0415
     from playwright.sync_api import sync_playwright  # noqa: PLC0415
 
+    validate_region(region)  # it is placed in the authorize URL below
     _ensure_profile_dir()
 
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
     state = secrets.token_urlsafe(16)
-    port = free_port()
-    redirect_uri = f'http://127.0.0.1:{port}/oauth/callback'
+    clicked_any = False  # did we ever find a consent control? (no -> likely a login page)
 
-    # Register the client exactly like kiro-cli (public, PKCE grants, redirect URI).
-    client = _oidc_client(region)
-    try:
-        reg = client.register_client(
-            clientName='kiro-cli',
-            clientType='public',
-            grantTypes=['authorization_code', 'refresh_token'],
-            redirectUris=[redirect_uri],
-            issuerUrl=start_url,
-            scopes=scopes,
-        )
-    except (BotoCoreError, ClientError) as e:
-        raise RegisterClientError(f'register-client failed: {e}', retryable=_is_transient(e)) from e
-    client_id, client_secret = reg['clientId'], reg['clientSecret']
-
-    # Local loopback server to capture the authorization code.
-    captured: dict[str, str] = {}
-
-    class _CB(http.server.BaseHTTPRequestHandler):
-        def do_GET(
-            self,
-        ) -> None:
-            """Capture the OAuth redirect's query params into ``captured``."""
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            captured.update({k: v[0] for k, v in q.items()})
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html')
-            self.end_headers()
-            self.wfile.write(b'<html><body><h3>Kiro session renewed. This tab can be closed.</h3></body></html>')
-
-        def log_message(self, *a: object, **b: object) -> None:
-            """Suppress the default HTTP-server console logging.
-
-            :param a: Ignored positional args of the base implementation.
-            :param b: Ignored keyword args of the base implementation.
-            """
-
-    srv = http.server.HTTPServer(('127.0.0.1', port), _CB)
-    threading.Thread(target=srv.handle_request, daemon=True).start()
-
-    query = urllib.parse.urlencode(
-        {
-            'response_type': 'code',
-            'client_id': client_id,
-            'redirect_uri': redirect_uri,
-            'state': state,
-            'code_challenge_method': 'S256',
-            'scopes': ' '.join(scopes),
-            'code_challenge': challenge,
-        }
-    )
-    authorize_url = f'https://oidc.{region}.amazonaws.com/authorize?{query}'
-
-    with sync_playwright() as p:
-        ctx = _launch_profile(p, headless=headless)
+    with _loopback_callback(state) as (redirect_uri, captured):
+        # Register the client exactly like kiro-cli (public, PKCE grants, redirect URI).
+        client = _oidc_client(region)
         try:
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            # The authorize URL federates to the IdP, which needs the SSO extension to
-            # see this device as compliant -- settle readiness before navigating.
-            _await_sso_extension(page)
-            page.goto(authorize_url, wait_until='domcontentloaded')
-            deadline = time.time() + CONFIG.pkce_auth_timeout_seconds
-            clicked_any = False  # did we ever find a consent control? (no -> likely a login page)
-            while time.time() < deadline and not captured.get('code'):
-                # A visible sign-in form only paints on a genuine logout, never during
-                # the transient redirects of an SSO re-auth -- so it is conclusive.
-                if _sign_in_form_visible(page):
-                    raise ProfileNotReadyError(
-                        "the dedicated profile's SSO session has expired and could not be "
-                        're-established silently. Re-run:\n  uv run kirov-session-manager setup'
-                    )
-                control, intent = _approve_control(page)
-                if control is None:
-                    page.wait_for_timeout(CONFIG.nav_retry_tick_ms)  # retry until the deadline
-                    continue
-                _dismiss_cookie_banner(page)  # else its overlay intercepts the click
-                try:
-                    control.click(timeout=CONFIG.click_timeout_ms)
-                    log.info('clicked the approve control: %s', intent)
-                    clicked_any = True
-                except PWError as e:
-                    log.debug('pkce_login: approve click failed (stale element?): %s', e)
-                page.wait_for_timeout(CONFIG.page_settle_ms)
-        except PWError as e:
-            if _browser_closed(e):
-                raise BrowserClosedError(
-                    'the dedicated browser was closed before the sign-in finished. Your saved tokens '
-                    'are untouched -- just re-run the command and leave the window alone while it works.'
-                ) from e
-            # Boundary wrap: an escaped Playwright error is an expected transient browser
-            # failure, not a bug -- surface it as a retryable TokenError.
-            raise TokenError(f'browser failed during PKCE authorization: {e}') from e
-        finally:
-            with contextlib.suppress(PWError):
-                ctx.close()
+            reg = client.register_client(
+                clientName='kiro-cli',
+                clientType='public',
+                grantTypes=['authorization_code', 'refresh_token'],
+                redirectUris=[redirect_uri],
+                issuerUrl=start_url,
+                scopes=scopes,
+            )
+        except (BotoCoreError, ClientError) as e:
+            raise RegisterClientError(f'register-client failed: {e}', retryable=_is_transient(e)) from e
+        client_id, client_secret = reg['clientId'], reg['clientSecret']
 
-    if not captured.get('code') or captured.get('state') != state:
+        query = urllib.parse.urlencode(
+            {
+                'response_type': 'code',
+                'client_id': client_id,
+                'redirect_uri': redirect_uri,
+                'state': state,
+                'code_challenge_method': 'S256',
+                'scopes': ' '.join(scopes),
+                'code_challenge': challenge,
+            }
+        )
+        authorize_url = f'https://oidc.{region}.amazonaws.com/authorize?{query}'
+
+        with sync_playwright() as p:
+            ctx = _launch_profile(p, headless=headless)
+            try:
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                # The authorize URL federates to the IdP, which needs the SSO extension to
+                # see this device as compliant -- settle readiness before navigating.
+                _await_sso_extension(page)
+                page.goto(authorize_url, wait_until='domcontentloaded')
+                deadline = time.time() + CONFIG.pkce_auth_timeout_seconds
+                while time.time() < deadline and not captured.get('code') and not captured.get('error'):
+                    # A visible sign-in form only paints on a genuine logout, never during
+                    # the transient redirects of an SSO re-auth -- so it is conclusive.
+                    if _sign_in_form_visible(page):
+                        raise ProfileNotReadyError(
+                            "the dedicated profile's SSO session has expired and could not be "
+                            're-established silently. Re-run:\n  uv run kirov-session-manager setup'
+                        )
+                    control, intent = _approve_control(page)
+                    if control is None:
+                        page.wait_for_timeout(CONFIG.nav_retry_tick_ms)  # retry until the deadline
+                        continue
+                    _dismiss_cookie_banner(page)  # else its overlay intercepts the click
+                    try:
+                        control.click(timeout=CONFIG.click_timeout_ms)
+                        log.info('clicked the approve control: %s', intent)
+                        clicked_any = True
+                    except PWError as e:
+                        log.debug('pkce_login: approve click failed (stale element?): %s', e)
+                    page.wait_for_timeout(CONFIG.page_settle_ms)
+            except PWError as e:
+                if _browser_closed(e):
+                    raise BrowserClosedError(
+                        'the dedicated browser was closed before the sign-in finished. Your saved tokens '
+                        'are untouched -- just re-run the command and leave the window alone while it works.'
+                    ) from e
+                # Boundary wrap: an escaped Playwright error is an expected transient browser
+                # failure, not a bug -- surface it as a retryable TokenError.
+                raise TokenError(f'browser failed during PKCE authorization: {e}') from e
+            finally:
+                with contextlib.suppress(PWError):
+                    ctx.close()
+        code = captured.get('code')
+        denied = captured.get('error')
+
+    if denied:
+        raise TokenError(f'the authorization was refused by the IdP ({denied}).', retryable=False)
+    if not code:
         if not clicked_any:
             # No consent control ever appeared and no code arrived: this is almost
             # certainly an unrecognized sign-in page, not a transient hiccup.
@@ -1521,14 +1614,14 @@ def pkce_login(  # noqa: PLR0915 -- one linear OAuth flow; splitting hurts trace
                 'SSO session has likely expired or its cookies are gone. Re-run:\n'
                 '  uv run kirov-session-manager setup'
             )
-        raise TokenError('did not receive an authorization code (state mismatch or timeout)')
+        raise TokenError('did not receive an authorization code before the timeout')
 
     try:
         token_response = client.create_token(
             clientId=client_id,
             clientSecret=client_secret,
             grantType='authorization_code',
-            code=captured['code'],
+            code=code,
             codeVerifier=verifier,
             redirectUri=redirect_uri,
         )
@@ -1915,7 +2008,7 @@ def run_once(
         return _renew_cycle(args, store)
 
 
-def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts traceability
+def _renew_cycle(  # noqa: PLR0912,PLR0915 -- one linear pipeline; splitting hurts traceability
     args: argparse.Namespace,
     store: StoreSession,
 ) -> int:
@@ -1929,15 +2022,20 @@ def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts trace
     token = store.read_token()
     reg = store.read_registration()
 
-    region = _required_setting(
-        token.get('region') or reg.get('region') or CONFIG.region,
-        'AWS region',
-        '--region REGION / KIRO_REGION',
+    region = validate_region(
+        _required_setting(
+            token.get('region') or reg.get('region') or CONFIG.region,
+            'AWS region',
+            '--region REGION / KIRO_REGION',
+        )
     )
-    start_url = _required_setting(
-        token.get('start_url') or CONFIG.start_url,
+    start_url = require_https(
+        _required_setting(
+            token.get('start_url') or CONFIG.start_url,
+            'IAM Identity Center start URL',
+            '--start-url URL / KIRO_START_URL',
+        ),
         'IAM Identity Center start URL',
-        '--start-url URL / KIRO_START_URL',
     )
     # The scopes the store itself records (the app's own registration) win; the
     # backend's fixed set is only the fallback for a store that records none.
@@ -2014,6 +2112,12 @@ def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts trace
         log.info('[1/3] starting device authorization (reusing existing client)...')
         dev = start_device_auth(region, client_id, client_secret, start_url)
         verify_url = dev['verificationUriComplete']
+        try:
+            require_https(verify_url, 'device verification URL')
+        except ConfigurationError as e:
+            # The browser is about to open this URL and click through it with a live SSO
+            # session, so anything but an https URL is refused outright.
+            raise DeviceAuthError(f'start-device-authorization returned an unusable URL: {e}', retryable=False) from e
         interval = dev.get('interval', CONFIG.default_device_poll_seconds)
         expires_in = dev.get('expiresIn', CONFIG.default_device_code_ttl_seconds)
 
@@ -2320,7 +2424,7 @@ def cmd_status(
     :return: ``0`` (status is informational; missing rows are not an error).
     """
     store = KiroCliStore(CONFIG)
-    with store.open() as sess:
+    with store.open(read_only=True) as sess:
         token = sess.read_token()
         reg = sess.read_registration()
         profile = sess.read_profile()

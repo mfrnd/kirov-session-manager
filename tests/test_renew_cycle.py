@@ -36,7 +36,7 @@ def device_flow_ok(
     monkeypatch.setattr(
         session,
         'start_device_auth',
-        lambda *_a: {'verificationUriComplete': 'u', 'deviceCode': 'd', 'interval': 1, 'expiresIn': 600},
+        lambda *_a: {'verificationUriComplete': 'https://u', 'deviceCode': 'd', 'interval': 1, 'expiresIn': 600},
     )
     monkeypatch.setattr(session, 'approve_in_dedicated', lambda *_a, **_k: 'APPROVED')
     monkeypatch.setattr(

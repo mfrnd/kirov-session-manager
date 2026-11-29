@@ -166,7 +166,7 @@ uv run kirov-session-manager renew --check-expiry 30                # browser re
 uv run kirov-session-manager renew --schedule 15 --check-expiry 60  # daemon: poll every 15 min, renew when <60 min TTL
 uv run kirov-session-manager status                                 # session/token status + is the profile still logged in?
 uv run kirov-session-manager status --no-probe                      # same, but skip the (few-second) browser liveness check
-uv run kirov-session-manager -v renew                               # DEBUG logging (works before or after the subcommand)
+uv run kirov-session-manager -v renew                               # DEBUG logging for auth debugging -- the output contains secrets
 ```
 
 `status` answers the question that actually matters before a renewal is due: besides the
@@ -216,6 +216,15 @@ uv run kirov-session-manager renew --profile-arn arn:aws:codewhisperer:eu-centra
 
 OAuth scopes are not configurable: the Kiro CLI registers a fixed set, and the tool
 uses it whenever it has to register a client itself.
+
+**Logging and secrets.** At the default level no secret is ever logged, only
+fingerprints. `-v` is meant for debugging authentication problems and deliberately
+logs the full OIDC requests and responses, including tokens and client secrets.
+Treat that output as a secret and do not leave `-v` on a scheduled run. The JSON files
+this tool writes are owner-only (`0600`) and written atomically. A diagnostic
+screenshot of an unconfirmed approval goes to the tool's data folder
+(`%LOCALAPPDATA%\kirov-session-manager\renew_approve_debug.png`), not the current
+directory.
 
 The full list of variables, flags, and defaults is in
 [ARCHITECTURE.md](ARCHITECTURE.md#51-configuration-env-vars--cli-overrides).

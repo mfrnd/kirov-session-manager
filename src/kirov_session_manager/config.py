@@ -47,8 +47,9 @@ class Config:
     #: when the account exposes multiple profiles and kiro-cli has none stored yet;
     #: empty -> use the single available one, or the first with a warning.
     profile_arn: str = ''
-    #: Diagnostic screenshot target; cwd-based so it never lands in the package tree.
-    debug_shot: Path = field(default_factory=lambda: Path.cwd() / 'renew_approve_debug.png')
+    #: Diagnostic screenshot target. It can show account details, so it lives in the
+    #: tool's own data directory rather than the (shared, predictable) working directory.
+    debug_shot: Path = field(default_factory=lambda: _DATA_DIR / 'renew_approve_debug.png')
 
     # --- Timing settings (no env-var mappings as of now). *_ms values feed
     # --- Playwright (which takes milliseconds); *_seconds values feed time.time()

@@ -485,7 +485,7 @@ uv run kirov-session-manager setup                     # ONLY when renew says a 
 uv run kirov-session-manager setup --manual            # force the window: different account, or a policy the PRT can't satisfy
 uv run kirov-session-manager setup --reset             # wipe the dedicated profile first, set up from scratch
 uv run kirov-session-manager status                    # show current session/token status (read-only)
-uv run kirov-session-manager -v renew                  # DEBUG logging (works before or after the subcommand)
+uv run kirov-session-manager -v renew                  # DEBUG logging for auth debugging -- logs secrets (see 7)
 uv run kirov-session-manager --cli-db D:\alt.sqlite3 status  # global override precedes the subcommand (see 5.1)
 ```
 
@@ -609,7 +609,39 @@ managers on the way up.
 
 ## 7. Safety & correctness properties
 
-- **Secrets are never logged** — only SHA‑256 prefixes and lengths.
+- **Secrets are never logged at the default level** — only SHA‑256 prefixes and lengths.
+  `-v` is the deliberate exception: it is a **debugging switch for authentication
+  problems**, and at DEBUG botocore logs complete request parameters and response
+  bodies — client secrets, authorization codes, device codes and access/refresh tokens.
+  That is intentional, because those bodies are exactly what diagnosing an auth failure
+  needs. Treat verbose output as a secret: do not paste it into tickets or chats, and
+  do not leave `-v` on a scheduled run.
+- **Secret files are owner‑only and written atomically.** Every JSON file this tool
+  writes (the refresh‑state sidecar) goes through `misc.atomic_write_json`. It writes to a uniquely
+  named `0600` temp file in the same directory, `fsync`s it, and `os.replace`s it into
+  place, deleting the temp file on any failure. A secret is therefore never briefly
+  world‑readable or half‑written, a failed write leaves no copy of it behind, and a file
+  an earlier version left looser is tightened to `0600`. New directories are `0700`.
+  (On Windows the mode bits are advisory; the per‑user profile ACLs apply.)
+- **Untrusted values are validated before use.** The region is checked against an
+  AWS‑region pattern before it goes into a URL this tool builds (the Q Developer
+  endpoint, the OIDC authorize URL). The start URL and the device verification URL must
+  be `https` before the browser is sent there and clicks through. The bearer‑authed
+  `ListAvailableProfiles` call follows no redirects (`urllib` would carry the
+  `Authorization` header to another host) and caps the reply size.
+- **The PKCE callback accepts only the real redirect.** `_loopback_callback` binds to an
+  OS‑assigned loopback port *before* the redirect URI is built, so there is no
+  port‑reuse race. It accepts only `GET /oauth/callback` with the expected `state`
+  (compared in constant time); strays and forgeries get a 404 and cannot consume the
+  redirect. It is always shut down and its socket closed, so a scheduler never leaks
+  ports or threads.
+- **The profile wipe is guarded.** `_wipe_profile` (`setup --reset`, and the
+  automatic wipe of a corrupted‑extension profile) refuses a filesystem root, the home
+  directory, a symlink, or a non‑empty directory that does not look like a Chrome
+  profile. `--refresh-profile` / `KIRO_REFRESH_PROFILE` is user input, and a typo there
+  must not become a recursive delete.
+- **Read‑only means read‑only.** `status` and start‑URL discovery open the SQLite store
+  with `mode=ro`, so "never writes the auth store" is enforced by the code.
 - **Upsert semantics** (`INSERT OR REPLACE`) recreate missing rows rather than silently
   no‑op'ing.
 - **Post‑write verification** guards against partial/incorrect writes.

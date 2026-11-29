@@ -162,9 +162,14 @@ class AuthStore(ABC):
     @abstractmethod
     def open(
         self,
+        *,
+        read_only: bool = False,
     ) -> contextlib.AbstractContextManager[StoreSession]:
         """Open the store for reading and writing.
 
+        :param read_only: The caller only reads (``status``, start-URL discovery). A
+            backend that can enforce that (SQLite) opens its handle read-only, so
+            "never writes the auth store" is guaranteed rather than just intended.
         :return: A context manager yielding a `StoreSession`; it owns and releases
             whatever handle the backend needs (e.g. the SQLite connection).
         :raises StoreError: The store is missing or unreadable.
@@ -283,6 +288,8 @@ class KiroCliStore(AuthStore):
     @contextlib.contextmanager
     def open(
         self,
+        *,
+        read_only: bool = False,
     ) -> Iterator[KiroCliSession]:
         """Open the SQLite store; always closes the connection, even on error.
 
@@ -290,13 +297,16 @@ class KiroCliStore(AuthStore):
         close -- hence this hand-rolled manager. Tolerates missing token/registration
         rows (post-logout); the engine self-heals.
 
+        :param read_only: Open the database with ``mode=ro`` so a read-only caller
+            (``status``, start-URL discovery) cannot write by accident.
         :raises StoreError: The DB file is missing (non-retryable) or its ``auth_kv``
             table cannot be read (retryable -- a running Kiro may hold the lock).
         """
         db = self._config.cli_db
         if not db.is_file():
             raise StoreError(f'sqlite store not found: {db}')
-        con = sqlite3.connect(db, timeout=self._config.db_timeout_seconds)
+        target = f'{db.resolve().as_uri()}?mode=ro' if read_only else str(db)
+        con = sqlite3.connect(target, timeout=self._config.db_timeout_seconds, uri=read_only)
         try:
             try:
                 rows = dict(con.execute('SELECT key, value FROM auth_kv'))
