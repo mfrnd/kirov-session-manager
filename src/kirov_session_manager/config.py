@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,10 +18,61 @@ from kirov_session_manager.exceptions import ConfigurationError
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-_LOCALAPPDATA = Path(os.environ.get('LOCALAPPDATA', ''))
-#: All of this tool's local data lives under ONE folder; the individual items stay
+#: The tool runs on Windows and Linux (incl. WSL); macOS falls into the Linux/XDG
+#: branch untested. Kiro lays its files out per-OS, so defaults are resolved from the
+#: platform rather than hard-coded to Windows.
+_WINDOWS = sys.platform == 'win32'
+
+
+def _data_home() -> Path:
+    """Per-user data root: ``%LOCALAPPDATA%`` on Windows, ``$XDG_DATA_HOME`` on Linux.
+
+    Where the Kiro CLI keeps its store (``Kiro-Cli`` / ``kiro-cli``) and where this
+    tool keeps its own data.
+
+    :return: The data-home directory.
+    """
+    if _WINDOWS:
+        return Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+    return Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share')
+
+
+def _config_home() -> Path:
+    """Per-user config root: ``%APPDATA%`` on Windows, ``$XDG_CONFIG_HOME`` on Linux.
+
+    The Electron userData base for the Kiro IDE (app name ``Kiro`` on both).
+
+    :return: The config-home directory.
+    """
+    if _WINDOWS:
+        return Path(os.environ.get('APPDATA') or Path.home() / 'AppData' / 'Roaming')
+    return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+
+
+def _cli_app_dir() -> Path:
+    """The Kiro CLI's data directory (holds ``data.sqlite3``).
+
+    ``%LOCALAPPDATA%\\Kiro-Cli`` on Windows, ``~/.local/share/kiro-cli`` on Linux (note
+    the different casing). Verified against live Windows and WSL installs.
+
+    :return: The CLI data directory.
+    """
+    return _data_home() / ('Kiro-Cli' if _WINDOWS else 'kiro-cli')
+
+
+def _ide_app_dir() -> Path:
+    """The Kiro IDE's Electron userData directory.
+
+    ``%APPDATA%\\Kiro`` on Windows, ``~/.config/Kiro`` on Linux.
+
+    :return: The IDE userData directory.
+    """
+    return _config_home() / 'Kiro'
+
+
+#: All of this tool's own local data lives under ONE folder; the individual items stay
 #: env-overridable (e.g. point the Chrome profile elsewhere via KIRO_REFRESH_PROFILE).
-_DATA_DIR = _LOCALAPPDATA / 'kirov-session-manager'
+_DATA_DIR = _data_home() / 'kirov-session-manager'
 
 
 def parse_positive_float(
@@ -51,8 +103,28 @@ class Config:
     """
 
     #: Kiro CLI's SQLite data store -- token, client registration and Q Developer
-    #: profile (env: KIRO_CLI_DB; flag: --cli-db).
-    cli_db: Path = field(default_factory=lambda: _LOCALAPPDATA / 'Kiro-Cli' / 'data.sqlite3')
+    #: profile (env: KIRO_CLI_DB; flag: --cli-db). %LOCALAPPDATA%\Kiro-Cli on Windows,
+    #: ~/.local/share/kiro-cli on Linux.
+    cli_db: Path = field(default_factory=lambda: _cli_app_dir() / 'data.sqlite3')
+    #: Kiro IDE's session token in the standard AWS SSO token cache -- the IDE
+    #: counterpart of `cli_db` (env: KIRO_IDE_TOKEN_FILE; flag: --ide-token-file).
+    #: Under ~/.aws on every OS (the AWS SDK's own location), so this needs no per-OS
+    #: branch. The matching client registration is the `<clientIdHash>.json` sibling.
+    ide_token_file: Path = field(
+        default_factory=lambda: Path.home() / '.aws' / 'sso' / 'cache' / 'kiro-auth-token.json'
+    )
+    #: Kiro IDE's selected Q Developer profile (env: KIRO_IDE_PROFILE_FILE; flag:
+    #: --ide-profile-file). Under the IDE's Electron userData dir (%APPDATA%\Kiro on
+    #: Windows, ~/.config/Kiro on Linux).
+    ide_profile_file: Path = field(
+        default_factory=lambda: _ide_app_dir() / 'User' / 'globalStorage' / 'kiro.kiroagent' / 'profile.json'
+    )
+    #: The Kiro IDE's userData directory, used only to detect whether the IDE is
+    #: installed (env: KIRO_IDE_APP_DIR; flag: --ide-app-dir). The IDE token lives under
+    #: ~/.aws, shared with the AWS CLI, so the token path cannot distinguish "Kiro IDE
+    #: installed" -- this dir (%APPDATA%\Kiro / ~/.config/Kiro) can. The CLI's install
+    #: dir is just its store's parent, so it needs no separate setting.
+    ide_app_dir: Path = field(default_factory=_ide_app_dir)
     #: The dedicated Chrome profile dir (env: KIRO_REFRESH_PROFILE).
     ded_profile: Path = field(default_factory=lambda: _DATA_DIR / 'chrome-profile')
     #: Sidecar file tracking the refresh token's expiry (env: KIRO_STATE).
@@ -65,7 +137,7 @@ class Config:
     #: IdC start URL (env: KIRO_START_URL; no tenant-specific default).
     start_url: str = ''
     # OAuth scopes are deliberately NOT configurable: each Kiro app registers a fixed
-    # set, so they are a constant of the store backend (stores.CLI_SCOPES).
+    # set, so they are constants of the store backends (stores.CLI_SCOPES / IDE_SCOPES).
     #: Pin a specific Q Developer profile ARN (env: KIRO_PROFILE_ARN). Only matters
     #: when the account exposes multiple profiles and kiro-cli has none stored yet;
     #: empty -> use the single available one, or the first with a warning.
@@ -151,6 +223,12 @@ class Config:
         cfg = cls()
         if 'KIRO_CLI_DB' in e:
             cfg.cli_db = Path(e['KIRO_CLI_DB'])
+        if 'KIRO_IDE_TOKEN_FILE' in e:
+            cfg.ide_token_file = Path(e['KIRO_IDE_TOKEN_FILE'])
+        if 'KIRO_IDE_PROFILE_FILE' in e:
+            cfg.ide_profile_file = Path(e['KIRO_IDE_PROFILE_FILE'])
+        if 'KIRO_IDE_APP_DIR' in e:
+            cfg.ide_app_dir = Path(e['KIRO_IDE_APP_DIR'])
         if 'KIRO_REFRESH_PROFILE' in e:
             cfg.ded_profile = Path(e['KIRO_REFRESH_PROFILE'])
         if 'KIRO_STATE' in e:

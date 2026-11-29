@@ -23,7 +23,18 @@ from kirov_session_manager.exceptions import (
 # Every CONFIG field an override flag can touch -- pre-registering these via monkeypatch
 # (to their current value) lets pytest restore them after a test that calls
 # _apply_cli_overrides, which mutates CONFIG directly rather than through monkeypatch.
-_OVERRIDABLE = ('cli_db', 'state_file', 'ded_profile', 'region', 'start_url', 'refresh_ttl_hours', 'profile_arn')
+_OVERRIDABLE = (
+    'cli_db',
+    'state_file',
+    'ded_profile',
+    'region',
+    'start_url',
+    'refresh_ttl_hours',
+    'profile_arn',
+    'ide_token_file',
+    'ide_profile_file',
+    'ide_app_dir',
+)
 
 
 def test_parse_args_setup_manual() -> None:
@@ -486,6 +497,29 @@ def test_status_unset_profile_needs_no_probe(
 def test_parse_args_status_no_probe() -> None:
     assert session.parse_args(['status', '--no-probe']).no_probe is True
     assert session.parse_args(['status']).no_probe is False
+
+
+def test_ide_location_flags_override_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The IDE store's locations have flags too, mirroring --cli-db (CLI > env > default)."""
+    for name in _OVERRIDABLE:
+        monkeypatch.setattr(session.CONFIG, name, getattr(session.CONFIG, name))
+    args = session.parse_args(
+        [
+            '--ide-token-file',
+            r'X:\ide\kiro-auth-token.json',
+            '--ide-profile-file',
+            r'X:\ide\profile.json',
+            '--ide-app-dir',
+            r'X:\ide\app',
+            'status',
+        ]
+    )
+    session._apply_cli_overrides(args)
+    assert session.CONFIG.ide_token_file == Path(r'X:\ide\kiro-auth-token.json')
+    assert session.CONFIG.ide_profile_file == Path(r'X:\ide\profile.json')
+    assert session.CONFIG.ide_app_dir == Path(r'X:\ide\app')
 
 
 def test_scopes_are_not_configurable() -> None:

@@ -1,7 +1,7 @@
 # KiroV Session Manager — Architecture
 
-A small tool that keeps a **Kiro CLI** IAM Identity Center (SSO‑OIDC) session alive
-by minting a **fresh refresh token** and writing it into Kiro's local auth store,
+A small tool that keeps a **Kiro** IAM Identity Center (SSO‑OIDC) session alive by
+minting a **fresh refresh token** and writing it into Kiro's local auth store,
 approving the required browser consent **hands‑off** through a dedicated Chrome
 profile.
 
@@ -40,8 +40,10 @@ Kiro keeps auth in a SQLite DB (verified as the real source of truth — corrupt
 logs Kiro out):
 
 ```text
-%LOCALAPPDATA%\Kiro-Cli\data.sqlite3   →   table  auth_kv(key TEXT PRIMARY KEY, value TEXT)
-                                           table  state(key TEXT PRIMARY KEY, value)
+# Windows:  %LOCALAPPDATA%\Kiro-Cli\data.sqlite3
+# Linux:    ~/.local/share/kiro-cli/data.sqlite3   (XDG data home; note the casing)
+#   →  table  auth_kv(key TEXT PRIMARY KEY, value TEXT)
+#   →  table  state(key TEXT PRIMARY KEY, value)
 ```
 
 Two `auth_kv` rows matter (note the upstream `odic` typo):
@@ -92,6 +94,41 @@ tables/DB remain).
 to disk, the live session picks it up on its next refresh — no restart needed. (Proven
 by forcing an in‑session refresh while the process's in‑memory refresh token was
 garbage; the refresh still succeeded and Kiro wrote a refreshed token back to disk.)
+
+### 2.1 Where the Kiro IDE stores auth
+
+The Kiro IDE (a VS Code / Electron fork) does **not** use the CLI's SQLite store. It
+keeps the same kind of IdC session in the **standard AWS SSO token cache** — plaintext
+JSON, *not* Electron `safeStorage` — laid out exactly as the AWS SDK/CLI do:
+
+```text
+%USERPROFILE%\.aws\sso\cache\kiro-auth-token.json      →  the session token
+%USERPROFILE%\.aws\sso\cache\<clientIdHash>.json       →  the client registration
+%APPDATA%\Kiro\User\globalStorage\kiro.kiroagent\profile.json  →  the Q Developer profile
+```
+
+The token file uses camelCase and names its registration by hash:
+
+```json
+{ "accessToken": "...", "refreshToken": "...", "expiresAt": "2026-12-03T17:43:52.725Z",
+  "clientIdHash": "869acc41…", "authMethod": "IdC", "provider": "Enterprise", "region": "eu-central-1" }
+```
+
+and `<clientIdHash>.json` holds `clientId` / `clientSecret` / `expiresAt`. Unlike the
+CLI token it carries **no `startUrl` and no `scopes`** — the device‑flow renewal does
+not need them (it reuses the existing client), and a from‑scratch login takes the start
+URL from `kiro-connection.json` or `KIRO_START_URL` / `--start-url`, and registers the
+IDE's fixed scope set `IDE_SCOPES` (wider than the CLI's — see §4.2). The profile is
+stored as `{arn, name}` rather than the CLI's `{arn, profile_name}`.
+
+**Verified runtime behavior (live IDE):** the IDE reads this cache and rewrites
+`kiro-auth-token.json` on every access‑token refresh (the new `accessToken` is written
+with `expiresAt` set to the write moment), and its **refresh token does not rotate** —
+identical to the CLI. So a freshly minted token written while the IDE is idle is picked
+up on its next refresh; renew with the IDE not mid‑refresh. A from‑scratch login is
+reproducible too: the registration filename is a deterministic
+`sha1(JSON.stringify({startUrl}))` (verified against the live file), so the tool writes
+the registration, token, and `kiro-connection.json` descriptor the IDE expects.
 
 ---
 
@@ -449,17 +486,39 @@ model is the Kiro CLI's own snake_case JSON shape (`access_token`, `refresh_toke
 translates to and from it, and the engine verifies a write by reading it back through
 the same handle, so the verification is identical for every backend.
 
-One backend implements it:
+Two backends implement it:
 
 - **`KiroCliStore` / `KiroCliSession`** — the CLI's SQLite `auth_kv` / `state` tables.
   The CLI's on‑disk shape *is* the canonical model, so there is no mapping. `open()`
   owns and closes the connection (and still backs `open_store()`).
+- **`KiroIdeStore` / `KiroIdeSession`** — the IDE's AWS SSO token cache (§2.1). It maps
+  camelCase ↔ snake_case, resolves the registration via the token's `clientIdHash`,
+  maps the profile `{arn, name}` ↔ `{arn, profile_name}`, and writes atomically while
+  **preserving the IDE‑only token fields** (`clientIdHash` / `authMethod` / `provider`)
+  so the file stays one the IDE accepts.
 
-A logged‑out store has no client registration to reuse; the CLI backend then
-self‑registers a public client the way `kiro-cli` does, via the PKCE flow (verified:
-the backend accepts such tokens). It registers the CLI's fixed scope set
-(`default_scopes` = `CLI_SCOPES`), because scopes are a property of the app's client
-registration, not of the org, the user or the token (see §5.1).
+A logged‑out store has no client registration to reuse, so **every backend can mint a
+session from scratch** via the PKCE flow (register a public client, authorize in the
+dedicated profile, create‑token). The CLI self‑registers the way `kiro-cli` does
+(verified: the backend accepts such tokens). The IDE does the same and then writes the
+files its login consists of: the registration under the deterministic filename the IDE
+derives, `_ide_client_id_hash` = `sha1(JSON.stringify({startUrl}))` (verified against a
+live install), the token with its `clientIdHash` pointing at it, and the
+`kiro-connection.json` descriptor that records the start URL and provider the token
+file omits. A from‑scratch IDE login therefore needs a start URL (`KIRO_START_URL` /
+`--start-url`), since no file supplies one yet; `KiroIdeSession` raises a
+`ConfigurationError` if it is missing. Each backend registers its own **fixed** scope
+set (`default_scopes`: `CLI_SCOPES` for the CLI, the wider `IDE_SCOPES` for the IDE),
+because scopes are a property of the app's client registration, not of the org, the
+user or the token (see §5.1).
+
+**Cross‑platform.** `config.py` resolves every default from `sys.platform`: the CLI
+store under `%LOCALAPPDATA%\Kiro-Cli` (Windows) or `~/.local/share/kiro-cli` (Linux),
+the IDE userData under `%APPDATA%\Kiro` or `~/.config/Kiro`, this tool's own data under
+`%LOCALAPPDATA%\…` or `$XDG_DATA_HOME/…`; the IDE SSO token stays under `~/.aws` on
+both. The one Windows‑only path (the `winreg` force‑install lookup) is guarded by
+`sys.platform` so it is a no‑op — and type‑checks — off Windows. The full gate suite
+passes on Windows and under WSL (Ubuntu).
 
 ---
 
@@ -517,6 +576,9 @@ The remaining two only affect a renewal (nothing else reads them), so they are
 | Env var | CLI flag (scope) | Meaning | Default |
 | -- | -- | -- | -- |
 | `KIRO_CLI_DB` | `--cli-db` (global) | Path to the Kiro **CLI**'s SQLite data store (`data.sqlite3`: the session token, the client registration and the Q Developer profile). Named for the store it belongs to, like `--no-cli` | `%LOCALAPPDATA%\Kiro-Cli\data.sqlite3` (Win) / `~/.local/share/kiro-cli/data.sqlite3` (Linux) |
+| `KIRO_IDE_TOKEN_FILE` | `--ide-token-file` (global) | Kiro **IDE** session token in the AWS SSO cache, the IDE counterpart of `--cli-db`. The client registration (`<clientIdHash>.json`) and `kiro-connection.json` are read and written next to it | `~/.aws/sso/cache/kiro-auth-token.json` |
+| `KIRO_IDE_PROFILE_FILE` | `--ide-profile-file` (global) | Kiro **IDE** Q Developer profile (kiroAgent `profile.json`) | `%APPDATA%\Kiro\…` (Win) / `~/.config/Kiro/…` (Linux) |
+| `KIRO_IDE_APP_DIR` | `--ide-app-dir` (global) | Kiro **IDE** userData dir, used only to detect the IDE is installed | `%APPDATA%\Kiro` (Win) / `~/.config/Kiro` (Linux) |
 | `KIRO_STATE` | `--state` (global) | Sidecar file tracking the refresh token's expiry (fingerprint + mint time + TTL) | `%LOCALAPPDATA%\kirov-session-manager\refresh-state.json` |
 | `KIRO_REFRESH_PROFILE` | `--refresh-profile` (global) | Dedicated Chrome profile dir | `%LOCALAPPDATA%\kirov-session-manager\chrome-profile` |
 | `KIRO_REGION` | `--region` (global) | Region (self‑heal fallback) | *(required when absent from the store)* |
@@ -531,11 +593,12 @@ existed.
 **OAuth scopes are deliberately not configurable.** They are a property of each Kiro
 *app*, not of the org or the user: the app's backend expects exactly the set its own
 client registers. The tool needs them only when it registers a client itself (a
-from‑scratch PKCE login after a logout). A renewal reuses the app's existing client and
-never sends them. They are therefore a constant of the store backend:
-`stores.CLI_SCOPES` (`codewhisperer:completions`, `analysis`, `conversations`). Scopes a
-store already records always win over these. Making them configurable would only add a
-way to mint a client Kiro cannot fully use.
+from‑scratch PKCE login after a logout, or a first IDE login). A renewal reuses the
+app's existing client and never sends them. They are therefore constants of the store
+backends: `stores.CLI_SCOPES` (`codewhisperer:completions`, `analysis`, `conversations`)
+and `stores.IDE_SCOPES` (the same plus `transformations` and `taskassist`, which back
+the IDE's extra features). Scopes a store already records always win over these.
+Making them configurable would only add a way to mint a client Kiro cannot fully use.
 
 ---
 
@@ -622,7 +685,8 @@ managers on the way up.
   needs. Treat verbose output as a secret: do not paste it into tickets or chats, and
   do not leave `-v` on a scheduled run.
 - **Secret files are owner‑only and written atomically.** Every JSON file this tool
-  writes (the refresh‑state sidecar) goes through `misc.atomic_write_json`. It writes to a uniquely
+  writes (the IDE token, registration, connection descriptor and profile, and the
+  refresh‑state sidecar) goes through `misc.atomic_write_json`. It writes to a uniquely
   named `0600` temp file in the same directory, `fsync`s it, and `os.replace`s it into
   place, deleting the temp file on any failure. A secret is therefore never briefly
   world‑readable or half‑written, a failed write leaves no copy of it behind, and a file

@@ -134,6 +134,11 @@ def test_from_scratch_login_uses_the_apps_fixed_scopes(
     assert seen == [expected]
 
 
+def test_ide_registers_its_wider_fixed_scope_set() -> None:
+    assert stores.KiroIdeSession(Path('t.json'), Path('p.json')).default_scopes == stores.IDE_SCOPES
+    assert set(stores.CLI_SCOPES) < set(stores.IDE_SCOPES)
+
+
 def test_load_config_exits_cleanly_on_a_bad_environment(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -388,6 +393,25 @@ def test_read_only_open_cannot_write(kiro_env: SimpleNamespace) -> None:
         assert sess.read_token()['access_token'] == SAMPLE_TOKEN['access_token']
         with pytest.raises(sqlite3.OperationalError, match='readonly'):
             sess.con.execute('DELETE FROM auth_kv')
+
+
+def _ide_config(tmp: Path) -> Config:
+    return Config(
+        ide_token_file=tmp / 'cache' / 'kiro-auth-token.json',
+        ide_profile_file=tmp / 'profile.json',
+        ide_app_dir=tmp,
+        start_url='',
+    )
+
+
+def test_ide_start_url_comes_from_the_connection_descriptor(tmp_path: Path) -> None:
+    cfg = _ide_config(tmp_path)
+    with stores.KiroIdeStore(cfg).open() as sess:
+        assert sess.read_start_url() == ''
+    descriptor = cfg.ide_token_file.with_name(stores.IDE_CONNECTION_FILENAME)
+    misc.atomic_write_json(descriptor, {'startUrl': 'https://org.awsapps.com/start'})
+    with stores.KiroIdeStore(cfg).open() as sess:
+        assert sess.read_start_url() == 'https://org.awsapps.com/start'
 
 
 @pytest.mark.parametrize(

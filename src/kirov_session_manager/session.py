@@ -69,13 +69,15 @@ venv/pip activation needed.
 
 Local data (dedicated Chrome profile, refresh-expiry state) lives under
 %LOCALAPPDATA%\\kirov-session-manager\\ by default. Env overrides: KIRO_CLI_DB (the
-Kiro CLI data store), KIRO_REFRESH_PROFILE (point the dedicated profile dir
-elsewhere), KIRO_REGION, KIRO_START_URL (used to self-heal after logout), KIRO_STATE
+Kiro CLI data store), KIRO_IDE_TOKEN_FILE / KIRO_IDE_PROFILE_FILE / KIRO_IDE_APP_DIR
+(the Kiro IDE store), KIRO_REFRESH_PROFILE (point the dedicated profile dir elsewhere),
+KIRO_REGION, KIRO_START_URL (used to self-heal after logout), KIRO_STATE
 (refresh-expiry sidecar file), KIRO_REFRESH_TTL_HOURS (the org's IdC session
 duration, default 8), KIRO_PROFILE_ARN (pin the Q Developer profile). OAuth scopes
-are not configurable: the Kiro CLI registers a fixed set (stores.CLI_SCOPES). Each
-setting has a matching CLI flag that wins over the env var (CLI > env > default): the
-data / SSO-instance settings are global and precede the subcommand (--cli-db, --state,
+are not configurable: each Kiro app registers a fixed set (stores.CLI_SCOPES /
+IDE_SCOPES). Each setting has a matching CLI flag that wins over the env var
+(CLI > env > default): the data / SSO-instance settings are global and precede the
+subcommand (--cli-db, --ide-token-file, --ide-profile-file, --ide-app-dir, --state,
 --refresh-profile, --region, --start-url), while --refresh-ttl-hours and
 --profile-arn are renew-scoped (they only affect a renewal).
 Run with the Kiro CLI closed so it does not lock the sqlite auth store.
@@ -600,14 +602,17 @@ def _sso_extension_forced() -> bool:
     """Whether Chrome policy force-installs the Microsoft SSO extension on this machine.
 
     Read from the registry rather than assumed, so unmanaged machines (where the
-    extension will never appear) do not pay the wait in `_await_sso_extension`.
+    extension will never appear) do not pay the wait in `_await_sso_extension`. The
+    force-install/PRT mechanism is Windows-only, so this is a no-op elsewhere -- the
+    ``sys.platform`` guard also keeps mypy from type-checking the Windows-only
+    ``winreg`` calls on other platforms.
 
     :return: ``True`` if `SSO_EXTENSION_ID` appears in Chrome's ExtensionInstallForcelist.
     """
-    try:
-        import winreg  # noqa: PLC0415 -- Windows-only; absent on other platforms
-    except ImportError:  # pragma: no cover -- non-Windows
+    if sys.platform != 'win32':
         return False
+    import winreg  # noqa: PLC0415 -- Windows-only
+
     for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         try:
             with winreg.OpenKey(root, _FORCELIST_SUBKEY) as key:
@@ -1967,6 +1972,27 @@ def parse_args(
         metavar='PATH',
         help="Kiro CLI's data store, data.sqlite3: token, client registration, profile (env KIRO_CLI_DB).",
     )
+    ap.add_argument(
+        '--ide-token-file',
+        type=Path,
+        metavar='PATH',
+        help=(
+            "Kiro IDE's session token, kiro-auth-token.json; its client registration and "
+            'kiro-connection.json are read next to it (env KIRO_IDE_TOKEN_FILE).'
+        ),
+    )
+    ap.add_argument(
+        '--ide-profile-file',
+        type=Path,
+        metavar='PATH',
+        help="Kiro IDE's Q Developer profile, kiroAgent profile.json (env KIRO_IDE_PROFILE_FILE).",
+    )
+    ap.add_argument(
+        '--ide-app-dir',
+        type=Path,
+        metavar='DIR',
+        help="Kiro IDE's userData dir; only detects that the IDE is installed (env KIRO_IDE_APP_DIR).",
+    )
     ap.add_argument('--state', type=Path, metavar='PATH', help='Refresh-expiry sidecar file (env KIRO_STATE).')
     ap.add_argument(
         '--refresh-profile',
@@ -2198,7 +2224,7 @@ def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts trace
     )
     start_url = require_https(
         _required_setting(
-            token.get('start_url') or CONFIG.start_url,
+            token.get('start_url') or store.read_start_url() or CONFIG.start_url,
             'IAM Identity Center start URL',
             '--start-url URL / KIRO_START_URL',
         ),
@@ -2268,10 +2294,11 @@ def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts trace
                 ) from e
             raise
     else:
-        # Registration wiped (e.g. after `kiro-cli logout`): re-register the SAME way
-        # kiro-cli does -- a public client with the PKCE authorization_code +
-        # refresh_token grants -- and complete the flow via the dedicated profile.
-        # Verified: the Kiro backend accepts tokens minted this way.
+        # Registration wiped (e.g. after `kiro-cli logout`) or never present (a fresh
+        # IDE login): re-register the SAME way kiro-cli does -- a public client with the
+        # PKCE authorization_code + refresh_token grants -- and complete the flow via the
+        # dedicated profile. Verified: the Kiro backend accepts tokens minted this way,
+        # and the store persists the registration where its app expects it.
         log.warning(
             'no client registration found (post-logout?); performing PKCE login '
             'via the dedicated profile (headless=%s)...',
@@ -2638,6 +2665,12 @@ def _apply_cli_overrides(
         CONFIG.region = args.region
     if getattr(args, 'start_url', None) is not None:
         CONFIG.start_url = args.start_url
+    if getattr(args, 'ide_token_file', None) is not None:
+        CONFIG.ide_token_file = args.ide_token_file
+    if getattr(args, 'ide_profile_file', None) is not None:
+        CONFIG.ide_profile_file = args.ide_profile_file
+    if getattr(args, 'ide_app_dir', None) is not None:
+        CONFIG.ide_app_dir = args.ide_app_dir
     if getattr(args, 'refresh_ttl_hours', None) is not None:
         CONFIG.refresh_ttl_hours = args.refresh_ttl_hours
     if getattr(args, 'profile_arn', None) is not None:

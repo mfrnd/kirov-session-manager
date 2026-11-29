@@ -17,15 +17,19 @@ backend.
 from __future__ import annotations
 
 import contextlib
+import datetime
+import hashlib
 import json
 import sqlite3
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
-from kirov_session_manager.exceptions import DbWriteError, StoreError
+from kirov_session_manager.exceptions import ConfigurationError, DbWriteError, StoreError
+from kirov_session_manager.misc import atomic_write_json, parse_expiry, read_json_dict
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from kirov_session_manager.config import Config
 
@@ -36,16 +40,19 @@ TOKEN_KEY = 'kirocli:odic:token'  # noqa: S105 -- sqlite row key name, not a sec
 REG_KEY = 'kirocli:odic:device-registration'
 PROFILE_KEY = 'api.codewhisperer.profile'
 
-#: The OAuth scopes the Kiro CLI registers its client with. They are a property of the
+#: The OAuth scopes each Kiro app registers its client with. They are a property of the
 #: APP, not of the org or the user: the app's backend expects exactly these. They are
 #: only needed when this tool registers a client itself (a from-scratch PKCE login after
-#: a logout); a renewal reuses the app's own client, and scopes the store already
-#: records always win. So they are fixed here rather than configurable.
+#: a logout, or a first IDE login); a renewal reuses the app's own client, and scopes the
+#: store already records always win. So they are fixed here rather than configurable.
+#: The IDE registers a superset (``transformations`` / ``taskassist`` back its extra
+#: features, which would otherwise be left without entitlement).
 CLI_SCOPES: tuple[str, ...] = (
     'codewhisperer:completions',
     'codewhisperer:analysis',
     'codewhisperer:conversations',
 )
+IDE_SCOPES: tuple[str, ...] = (*CLI_SCOPES, 'codewhisperer:transformations', 'codewhisperer:taskassist')
 
 
 def _stored_profile(
@@ -82,11 +89,12 @@ class StoreSession(ABC):
     from its own on-disk format; the engine never sees the difference.
 
     Reads return ``{}`` / ``None`` for an absent record rather than raising, because a
-    logged-out store (no token/registration) is a normal, self-healing state.
+    logged-out store (no token/registration) is a normal, self-healing state: every
+    backend can mint a session from scratch via `write_registration` + `write_token`.
     """
 
     #: The scopes to register when minting from scratch (no stored token/registration
-    #: to copy them from): that app's own fixed set (`CLI_SCOPES`).
+    #: to copy them from): that app's own fixed set (`CLI_SCOPES` / `IDE_SCOPES`).
     default_scopes: tuple[str, ...] = CLI_SCOPES
 
     @abstractmethod
@@ -157,11 +165,17 @@ class StoreSession(ABC):
         self.write_registration(registration)
         self.write_token(token)
 
+    def read_start_url(
+        self,
+    ) -> str:
+        """:return: The IdC start URL the store itself records outside the token, or ``''``."""
+        return ''
+
 
 class AuthStore(ABC):
     """One place a Kiro session is stored, identified by `key` (the store name)."""
 
-    #: The store name and log label for this backend (e.g. ``'cli'``).
+    #: The store name and log label for this backend (e.g. ``'cli'`` / ``'ide'``).
     key: str
 
     @property
@@ -171,11 +185,18 @@ class AuthStore(ABC):
     ) -> str:
         """:return: A human-readable path/identifier for logs and ``status``."""
 
+    @property
     @abstractmethod
-    def exists(
+    def install_dir(
+        self,
+    ) -> Path:
+        """:return: The app's user directory whose existence means it is installed."""
+
+    def installed(
         self,
     ) -> bool:
-        """:return: Whether the underlying store is present on this machine."""
+        """:return: Whether the owning app looks installed (its `install_dir` exists)."""
+        return self.install_dir.is_dir()
 
     @abstractmethod
     def open(
@@ -309,7 +330,8 @@ class KiroCliSession(StoreSession):
 
 
 class KiroCliStore(AuthStore):
-    """The Kiro CLI's SQLite auth store (``%LOCALAPPDATA%\\Kiro-Cli\\data.sqlite3``)."""
+    """The Kiro CLI's SQLite auth store (``%LOCALAPPDATA%\\Kiro-Cli\\data.sqlite3`` on
+    Windows, ``~/.local/share/kiro-cli/data.sqlite3`` on Linux)."""
 
     key = 'cli'
 
@@ -329,10 +351,14 @@ class KiroCliStore(AuthStore):
     ) -> str:
         return str(self._config.cli_db)
 
-    def exists(
+    @property
+    def install_dir(
         self,
-    ) -> bool:
-        return self._config.cli_db.is_file()
+    ) -> Path:
+        # The store's own directory (e.g. %LOCALAPPDATA%\Kiro-Cli) is CLI-specific, so
+        # its existence is a sound "CLI installed" signal; following --cli-db keeps the two
+        # consistent when the store is relocated.
+        return self._config.cli_db.parent
 
     @contextlib.contextmanager
     def open(
@@ -366,3 +392,275 @@ class KiroCliStore(AuthStore):
             yield KiroCliSession(con, rows)
         finally:
             con.close()
+
+
+def _to_ide_timestamp(
+    iso: str,
+) -> str:
+    """Render an expiry in the Kiro IDE / AWS-SDK SSO-cache form (RFC3339, ms + ``Z``).
+
+    The IDE's own writer uses ``2026-12-03T17:43:52.725Z``; our canonical model carries
+    a plain ``isoformat(timespec='seconds')`` string. Both are RFC3339 and the SDK
+    parses either, but matching the IDE's shape keeps the file indistinguishable from
+    one the IDE wrote itself.
+
+    :param iso: An ISO8601 expiry in the canonical model.
+    :return: The same instant as ``...mmmZ`` in UTC.
+    """
+    dt = parse_expiry(iso).astimezone(datetime.UTC)
+    return dt.strftime('%Y-%m-%dT%H:%M:%S.') + f'{dt.microsecond // 1000:03d}Z'
+
+
+def _read_json_dict(
+    path: Path,
+) -> dict[str, Any]:
+    """Read a JSON object from `path`, or ``{}`` if it is absent/unreadable/not an object.
+
+    Kept as the module-local name the IDE backend uses; the implementation is shared
+    with `session.py` via `misc.read_json_dict`.
+
+    :param path: The file to read.
+    :return: The parsed object, or ``{}``.
+    """
+    return read_json_dict(path)
+
+
+#: The provider this tool targets. The IDE also supports BuilderId / Internal / social
+#: / external_idp, but this tool only renews enterprise IAM Identity Center sessions.
+IDE_PROVIDER = 'Enterprise'
+#: The IDE's "connection descriptor" sibling of the token file: it records the start
+#: URL and provider the token file itself does not carry, so the IDE can recover them.
+IDE_CONNECTION_FILENAME = 'kiro-connection.json'
+
+
+def _ide_client_id_hash(
+    start_url: str,
+) -> str:
+    """The IDE's registration-file key for a start URL.
+
+    Replicates the IDE's own scheme, ``sha1(JSON.stringify({startUrl})).hex()`` (verified
+    against a live install), so a registration this tool writes lands at the exact file
+    the IDE will look for. SHA-1 here is a cache key, not a security primitive.
+
+    :param start_url: The IAM Identity Center start URL.
+    :return: The 40-char hex digest the IDE uses as the registration filename / clientIdHash.
+    """
+    payload = json.dumps({'startUrl': start_url}, separators=(',', ':'), ensure_ascii=False)
+    return hashlib.sha1(payload.encode('utf-8')).hexdigest()  # noqa: S324 -- matches the IDE's cache-key scheme
+
+
+class KiroIdeSession(StoreSession):
+    """A `StoreSession` over the Kiro IDE's AWS SSO token cache (plaintext JSON).
+
+    The IDE keeps its session in ``~/.aws/sso/cache/kiro-auth-token.json`` (camelCase
+    ``accessToken`` / ``refreshToken`` / ``expiresAt`` / ``clientIdHash`` / ``region``),
+    the matching client registration in the ``<clientIdHash>.json`` sibling, and the
+    selected Q Developer profile in the kiroAgent extension's ``profile.json`` as
+    ``{arn, name}``. This maps all three to and from the tool's canonical model, and
+    preserves the IDE-only token fields (``clientIdHash`` / ``authMethod`` /
+    ``provider``) across a write so the file stays one the IDE accepts.
+
+    It can also mint a login from scratch: `write_registration` names the registration
+    the IDE's way (`_ide_client_id_hash`) and writes the `kiro-connection.json`
+    descriptor, so a logged-out (or never-signed-in) IDE is recoverable given a start
+    URL - exactly the PKCE recovery the CLI backend already does.
+    """
+
+    default_scopes = IDE_SCOPES
+
+    def __init__(
+        self,
+        token_file: Path,
+        profile_file: Path,
+        start_url: str = '',
+    ) -> None:
+        """
+        :param token_file: Path to ``kiro-auth-token.json``.
+        :param profile_file: Path to the kiroAgent ``profile.json``.
+        :param start_url: The IdC start URL, needed to name a NEW registration (the IDE
+            keys it by ``sha1(JSON.stringify({startUrl}))``) and to write the connection
+            descriptor; only consulted when minting from scratch.
+        """
+        self._token_file = token_file
+        self._profile_file = profile_file
+        self._start_url = start_url
+        #: The last raw token JSON read, so a write can preserve the IDE-only fields.
+        self._raw_token: dict[str, Any] = {}
+
+    def read_token(
+        self,
+    ) -> dict[str, Any]:
+        raw = _read_json_dict(self._token_file)
+        self._raw_token = raw
+        if not raw.get('accessToken') and not raw.get('refreshToken'):
+            return {}
+        return {
+            'access_token': raw.get('accessToken', ''),
+            'refresh_token': raw.get('refreshToken', ''),
+            'expires_at': raw.get('expiresAt', ''),
+            'region': raw.get('region', ''),
+        }
+
+    def _registration_file(
+        self,
+    ) -> Path | None:
+        raw = self._raw_token or _read_json_dict(self._token_file)
+        client_hash = raw.get('clientIdHash')
+        return self._token_file.with_name(f'{client_hash}.json') if client_hash else None
+
+    def read_registration(
+        self,
+    ) -> dict[str, Any]:
+        regfile = self._registration_file()
+        if regfile is None:
+            return {}
+        raw = _read_json_dict(regfile)
+        if not raw.get('clientId'):
+            return {}
+        return {
+            'client_id': raw.get('clientId', ''),
+            'client_secret': raw.get('clientSecret', ''),
+            'client_secret_expires_at': raw.get('expiresAt', ''),
+            'region': self._raw_token.get('region', ''),
+            'oauth_flow': 'Pkce',
+        }
+
+    def read_profile(
+        self,
+    ) -> dict[str, str] | None:
+        raw = _read_json_dict(self._profile_file)
+        if not raw.get('arn'):
+            return None
+        return {'arn': raw['arn'], 'profile_name': raw.get('name', '')}
+
+    def read_start_url(
+        self,
+    ) -> str:
+        """The start URL from the ``kiro-connection.json`` descriptor the IDE keeps.
+
+        The token file carries none, but the descriptor next to it records it, so an
+        existing IDE login needs no ``--start-url`` / ``KIRO_START_URL``.
+        """
+        url = _read_json_dict(self._token_file.with_name(IDE_CONNECTION_FILENAME)).get('startUrl')
+        return url if isinstance(url, str) else ''
+
+    def write_token(
+        self,
+        token: dict[str, Any],
+    ) -> None:
+        raw = dict(self._raw_token)  # keep clientIdHash / authMethod / provider
+        raw['accessToken'] = token.get('access_token', '')
+        raw['refreshToken'] = token.get('refresh_token', '')
+        if token.get('expires_at'):
+            raw['expiresAt'] = _to_ide_timestamp(token['expires_at'])
+        if token.get('region'):
+            raw['region'] = token['region']
+        raw.setdefault('authMethod', 'IdC')
+        raw.setdefault('provider', IDE_PROVIDER)
+        try:
+            atomic_write_json(self._token_file, raw)
+        except OSError as e:
+            raise DbWriteError(f'could not write the Kiro IDE token cache: {e}') from e
+        self._raw_token = raw
+
+    def write_registration(
+        self,
+        registration: dict[str, Any],
+    ) -> None:
+        """Persist a client registration, creating the IDE login when there is none.
+
+        Names the registration file the IDE's way - ``sha1(JSON.stringify({startUrl}))``
+        - points the (soon-to-be-written) token's ``clientIdHash`` at it, and writes the
+        ``kiro-connection.json`` descriptor the IDE reads to recover the start URL and
+        provider (the token file carries neither). `write_token` then emits a token whose
+        ``clientIdHash`` matches, so the IDE accepts the whole set as one of its own.
+
+        :param registration: The client registration in the canonical model.
+        :raises ConfigurationError: No start URL is available to key the registration.
+        :raises DbWriteError: A registration/descriptor file could not be written.
+        """
+        if not self._start_url:
+            raise ConfigurationError(
+                'cannot create a Kiro IDE login without a start URL -- '
+                'provide it with --start-url URL / KIRO_START_URL.'
+            )
+        client_hash = _ide_client_id_hash(self._start_url)
+        region = registration.get('region', '') or self._raw_token.get('region', '')
+        reg_payload = {
+            'clientId': registration.get('client_id', ''),
+            'clientSecret': registration.get('client_secret', ''),
+            'expiresAt': registration.get('client_secret_expires_at', ''),
+        }
+        connection = {'authMethod': 'IdC', 'provider': IDE_PROVIDER, 'startUrl': self._start_url, 'region': region}
+        try:
+            atomic_write_json(self._token_file.with_name(f'{client_hash}.json'), reg_payload)
+            atomic_write_json(self._token_file.with_name(IDE_CONNECTION_FILENAME), connection)
+        except OSError as e:
+            raise DbWriteError(f'could not write the Kiro IDE client registration: {e}') from e
+        # Point the token (written next) at this registration, and carry provider/region
+        # so write_token emits a consistent file.
+        self._raw_token['clientIdHash'] = client_hash
+        self._raw_token.setdefault('authMethod', 'IdC')
+        self._raw_token['provider'] = IDE_PROVIDER
+        if region:
+            self._raw_token['region'] = region
+
+    def write_profile(
+        self,
+        profile: dict[str, str],
+    ) -> None:
+        raw = _read_json_dict(self._profile_file)
+        raw['arn'] = profile['arn']
+        raw['name'] = profile.get('profile_name', '')
+        try:
+            atomic_write_json(self._profile_file, raw)
+        except OSError as e:
+            raise DbWriteError(f'could not write the Kiro IDE profile: {e}') from e
+
+
+class KiroIdeStore(AuthStore):
+    """The Kiro IDE's session in the AWS SSO token cache (``~/.aws/sso/cache/``)."""
+
+    key = 'ide'
+
+    def __init__(
+        self,
+        config: Config,
+    ) -> None:
+        """
+        :param config: The process configuration; ``ide_token_file`` /
+            ``ide_profile_file`` / ``ide_app_dir`` are read lazily at `open`.
+        """
+        self._config = config
+
+    @property
+    def location(
+        self,
+    ) -> str:
+        return str(self._config.ide_token_file)
+
+    @property
+    def install_dir(
+        self,
+    ) -> Path:
+        # The token lives under ~/.aws (shared with the AWS CLI), so only the IDE's own
+        # userData dir (%APPDATA%\Kiro / ~/.config/Kiro) distinguishes "IDE installed".
+        return self._config.ide_app_dir
+
+    @contextlib.contextmanager
+    def open(
+        self,
+        *,
+        read_only: bool = False,
+    ) -> Iterator[KiroIdeSession]:
+        """Open the IDE token cache.
+
+        No OS handle is held (the backend reads/writes plain JSON files on demand), and
+        the SSO cache directory need not exist yet: a from-scratch login creates it on
+        write. Callers decide whether to act at all via `installed()`.
+        """
+        yield KiroIdeSession(
+            self._config.ide_token_file,
+            self._config.ide_profile_file,
+            start_url=self._config.start_url,
+        )
