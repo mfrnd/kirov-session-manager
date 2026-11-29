@@ -1,6 +1,6 @@
 [project]
 name = "kirov-session-manager"
-version = "0.1.0"
+version = "1.0.0"
 description = "Keep an AWS Kiro CLI SSO-OIDC session alive: mint fresh refresh tokens hands-off via a dedicated Chrome profile"
 readme = "README.md"
 license = { file = "LICENSE" }
