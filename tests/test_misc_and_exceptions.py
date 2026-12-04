@@ -136,3 +136,6 @@ def test_is_transient_classification() -> None:
     assert session._is_transient(client_error('SlowDownException')) is True
     assert session._is_transient(client_error('InvalidClientException')) is False
     assert session._is_transient(ValueError('x')) is False
+    assert session._is_invalid_client(client_error('InvalidClientException')) is True
+    assert session._is_invalid_client(client_error('ThrottlingException')) is False
+    assert session._is_invalid_client(None) is False

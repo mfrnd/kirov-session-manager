@@ -49,6 +49,9 @@ LOG_DATEFMT = '%Y-%m-%dT%H:%M:%S%z'
 #: Developer endpoint and the OIDC authorize URL); botocore only validates the calls
 #: it makes.
 _REGION_RE = re.compile(r'^[a-z]{2,}(?:-[a-z]+)+-\d{1,2}$')
+#: A WSL distro name as ``wsl.exe --install`` / ``--import`` accept it. Validated because
+#: it is passed to ``wsl.exe -d``: an option-looking or odd name must not get that far.
+_WSL_DISTRO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 
 
 @contextlib.contextmanager
@@ -201,10 +204,13 @@ _LEVEL_COLORS = {
     logging.ERROR: '\x1b[91m',  # bright red
     logging.CRITICAL: '\x1b[1;91m',  # bold bright red
 }
-#: One color per scope, so a CLI pass and an IDE pass stand apart at a glance.
+#: One color per scope, so a CLI pass and an IDE pass stand apart at a glance. The WSL
+#: CLI is blue, a sibling of the Windows CLI's cyan (white would barely differ from the
+#: text, and yellow is the WARNING color).
 _SCOPE_COLORS = {
     'cli': '\x1b[96m',  # bright cyan
     'ide': '\x1b[95m',  # bright magenta
+    'wsl-cli': '\x1b[94m',  # bright blue
     ENGINE_SCOPE: '\x1b[92m',  # bright green
 }
 #: Width the level name is padded to, matching ``%(levelname)-7s`` in `LOG_FORMAT`.
@@ -348,6 +354,22 @@ def validate_region(
     if not _REGION_RE.match(region):
         raise ConfigurationError(f'{region!r} is not a valid AWS region name (expected e.g. eu-central-1).')
     return region
+
+
+def validate_wsl_distro(
+    name: str,
+) -> str:
+    """Return `name` if it can be a WSL distro name, else raise.
+
+    :param name: The candidate distro name (from env or CLI).
+    :return: The same name.
+    :raises ConfigurationError: It cannot be a distro name (so it must not reach ``wsl.exe``).
+    """
+    if not _WSL_DISTRO_RE.match(name):
+        raise ConfigurationError(
+            f'{name!r} is not a valid WSL distro name (letters, digits, ".", "_" and "-"; e.g. Ubuntu-22.04).'
+        )
+    return name
 
 
 def require_https(

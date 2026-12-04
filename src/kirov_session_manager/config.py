@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from kirov_session_manager.exceptions import ConfigurationError
+from kirov_session_manager.misc import validate_wsl_distro
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -157,7 +158,10 @@ class Config:
     #: integrates with the Microsoft identity broker for Entra Conditional Access
     #: (see ARCHITECTURE/README).
     browser_channel: str = 'chrome'
-
+    #: The WSL distro whose Kiro CLI the ``wsl-cli`` store renews (env: KIRO_WSL_DISTRO;
+    #: flag: --wsl-distro; Windows only). Empty -> the user's default distro. It is only
+    #: ever acted on while it is already running: this tool never starts WSL.
+    wsl_distro: str = ''
     # --- Timing settings (no env-var mappings as of now). *_ms values feed
     # --- Playwright (which takes milliseconds); *_seconds values feed time.monotonic()
     # --- arithmetic / sqlite / the OIDC poll loop.
@@ -167,6 +171,8 @@ class Config:
     max_quick_retries: int = 3
     #: sqlite busy-wait before failing (a running Kiro may hold the lock).
     db_timeout_seconds: int = 5
+    #: ``wsl-cli`` store: how long one ``wsl.exe`` call (running-check or helper) may take.
+    wsl_timeout_seconds: int = 30
     #: Interactive setup: wait for the user to close the window.
     setup_timeout_seconds: int = 15 * 60
     #: How long to wait for Chrome to force-install AND ENABLE the Microsoft SSO
@@ -260,4 +266,6 @@ class Config:
                     f'(choose one of: {", ".join(BROWSER_CHANNELS)}).'
                 )
             cfg.browser_channel = e['KIRO_BROWSER']
+        if 'KIRO_WSL_DISTRO' in e:
+            cfg.wsl_distro = validate_wsl_distro(e['KIRO_WSL_DISTRO']) if e['KIRO_WSL_DISTRO'] else ''
         return cfg

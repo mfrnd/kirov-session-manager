@@ -4,8 +4,9 @@ The tool's canonical in-memory model is the Kiro CLI's own JSON shape -- snake_c
 ``token`` / ``registration`` / ``profile`` dicts (see the key constants and
 ARCHITECTURE.md §2). Each backend translates between that model and its on-disk
 format, so a single renewal engine in `session.py` can target several stores in one
-run (the CLI's SQLite ``auth_kv``, and -- added later -- the Kiro IDE's AWS SSO token
-cache) without knowing how any of them is laid out.
+run (the CLI's SQLite ``auth_kv``, the Kiro IDE's AWS SSO token cache, and -- from
+Windows -- the CLI's store inside a running WSL distro) without knowing how any of them
+is laid out.
 
 A backend is an `AuthStore`: it says where it lives (`location`), whether it is there
 (`exists`), and yields a writable `StoreSession` from `open()`. The session is the
@@ -22,14 +23,15 @@ import hashlib
 import json
 import sqlite3
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from kirov_session_manager import wsl
 from kirov_session_manager.exceptions import ConfigurationError, DbWriteError, StoreError
-from kirov_session_manager.misc import atomic_write_json, parse_expiry, read_json_dict
+from kirov_session_manager.misc import atomic_write_json, parse_expiry, read_json_dict, validate_wsl_distro
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-    from pathlib import Path
+    from collections.abc import Callable, Iterator
 
     from kirov_session_manager.config import Config
 
@@ -55,6 +57,46 @@ CLI_SCOPES: tuple[str, ...] = (
 IDE_SCOPES: tuple[str, ...] = (*CLI_SCOPES, 'codewhisperer:transformations', 'codewhisperer:taskassist')
 
 
+def _parse_profile_value(
+    raw: object,
+) -> dict[str, str] | None:
+    """Parse a stored profile value (JSON text); corrupt / arn-less reads as ``None``.
+
+    :param raw: The ``state`` row's value as stored, or ``None``.
+    :return: The parsed profile dict (with at least ``arn``), or ``None``.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        prof = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return prof if isinstance(prof, dict) and prof.get('arn') else None
+
+
+def _parse_kv_value(
+    key: str,
+    raw: object,
+) -> dict[str, Any]:
+    """Parse a stored ``auth_kv`` value (JSON text) into a record.
+
+    :param key: The row key, for the error message.
+    :param raw: The value as stored, or ``None`` / ``''`` for an absent row.
+    :return: The record, or ``{}`` if the row is absent.
+    :raises StoreError: The value is not a JSON object.
+    """
+    if not raw:
+        return {}
+    # The messages below deliberately never include the value: it is a secret.
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError as e:
+        raise StoreError(f'the {key} row of the auth store is not valid JSON') from e
+    if not isinstance(value, dict):
+        raise StoreError(f'the {key} row of the auth store is not a JSON object')
+    return value
+
+
 def _stored_profile(
     con: sqlite3.Connection,
 ) -> dict[str, str] | None:
@@ -71,13 +113,7 @@ def _stored_profile(
         row = con.execute('SELECT value FROM state WHERE key=?', (PROFILE_KEY,)).fetchone()
     except sqlite3.OperationalError:
         return None
-    if not row or not row[0]:
-        return None
-    try:
-        prof = json.loads(row[0])
-    except (ValueError, TypeError):
-        return None
-    return prof if isinstance(prof, dict) and prof.get('arn') else None
+    return _parse_profile_value(row[0] if row else None)
 
 
 class StoreSession(ABC):
@@ -203,6 +239,16 @@ class AuthStore(ABC):
         """:return: Whether the owning app looks installed (its `install_dir` exists)."""
         return self.install_dir.is_dir()
 
+    def skip_reason(
+        self,
+    ) -> str | None:
+        """Why this store cannot be acted on right now, for the "skipping" log line.
+
+        :return: ``None`` if the store is usable, else a short reason (by default
+            "not installed (<install_dir> not found)").
+        """
+        return None if self.installed() else f'not installed ({self.install_dir} not found)'
+
     @abstractmethod
     def open(
         self,
@@ -253,16 +299,7 @@ class KiroCliSession(StoreSession):
             raise StoreError(f'cannot read auth_kv (is Kiro locking the db?): {e}', retryable=True) from e
         except sqlite3.DatabaseError as e:
             raise StoreError(f'the auth store is unreadable or corrupt: {e}') from e
-        if not row or not row[0]:
-            return {}
-        # The messages below deliberately never include the value: it is a secret.
-        try:
-            value = json.loads(row[0])
-        except ValueError as e:
-            raise StoreError(f'the {key} row of the auth store is not valid JSON') from e
-        if not isinstance(value, dict):
-            raise StoreError(f'the {key} row of the auth store is not a JSON object')
-        return value
+        return _parse_kv_value(key, row[0] if row else None)
 
     def read_token(
         self,
@@ -674,3 +711,221 @@ class KiroIdeStore(AuthStore):
             self._config.ide_profile_file,
             start_url=self._config.start_url,
         )
+
+
+#: Where the Kiro CLI keeps its store inside a distro, for `location` before a probe
+#: has reported the real path (the helper honors ``$XDG_DATA_HOME``).
+WSL_DEFAULT_DB = '~/.local/share/kiro-cli/data.sqlite3'
+
+
+class KiroWslCliSession(StoreSession):
+    """A `StoreSession` over the Kiro CLI's SQLite store inside a WSL distro.
+
+    Same rows and same canonical model as `KiroCliSession` -- it is the same app -- but
+    every read and write is a request to `wsl_helper` running in the distro (see
+    `wsl.run_helper`). One ``read`` request snapshots all three records; every write
+    invalidates that snapshot, so the engine's read-back verification really reads
+    the store again.
+    """
+
+    app_label = 'Kiro CLI (WSL)'
+    default_scopes = CLI_SCOPES
+
+    def __init__(
+        self,
+        call: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        read_only: bool,
+        db_timeout: float,
+    ) -> None:
+        """
+        :param call: Sends one request to the helper and returns its reply (raises
+            `StoreError` when the bridge itself fails, e.g. the distro stopped).
+        :param read_only: Open the database read-only and refuse every write.
+        :param db_timeout: The SQLite busy-wait inside the distro, in seconds.
+        """
+        self._call = call
+        self._read_only = read_only
+        self._db_timeout = db_timeout
+        self._snapshot: dict[str, Any] | None = None
+
+    def _read(
+        self,
+    ) -> dict[str, Any]:
+        if self._snapshot is None:
+            reply = self._call({'op': 'read', 'read_only': self._read_only, 'timeout': self._db_timeout})
+            if reply.get('ok') is not True:
+                # Only a lock is worth a quick retry; missing / corrupt / usage are not.
+                raise StoreError(str(reply.get('error') or 'unknown error'), retryable=reply.get('kind') == 'locked')
+            self._snapshot = reply
+        return self._snapshot
+
+    def _write(
+        self,
+        request: dict[str, Any],
+    ) -> None:
+        if self._read_only:
+            raise DbWriteError('the WSL auth store was opened read-only', retryable=False)
+        self._snapshot = None  # the next read re-reads the store (read-back verification)
+        reply = self._call({'op': 'write', 'timeout': self._db_timeout, **request})
+        if reply.get('ok') is not True:
+            raise DbWriteError(
+                f'WSL sqlite write failed: {reply.get("error") or "unknown error"}',
+                retryable=reply.get('kind') == 'locked',
+            )
+
+    def read_token(
+        self,
+    ) -> dict[str, Any]:
+        return _parse_kv_value(TOKEN_KEY, self._read().get('token'))
+
+    def read_registration(
+        self,
+    ) -> dict[str, Any]:
+        return _parse_kv_value(REG_KEY, self._read().get('registration'))
+
+    def read_profile(
+        self,
+    ) -> dict[str, str] | None:
+        return _parse_profile_value(self._read().get('profile'))
+
+    def write_token(
+        self,
+        token: dict[str, Any],
+    ) -> None:
+        self._write({'auth_kv': [[TOKEN_KEY, json.dumps(token)]]})
+
+    def write_registration(
+        self,
+        registration: dict[str, Any],
+    ) -> None:
+        self._write({'auth_kv': [[REG_KEY, json.dumps(registration)]]})
+
+    def write_profile(
+        self,
+        profile: dict[str, str],
+    ) -> None:
+        self._write({'profile': json.dumps(profile)})
+
+    def write_login(
+        self,
+        registration: dict[str, Any],
+        token: dict[str, Any],
+    ) -> None:
+        """Write the registration and the token in ONE request, hence one transaction."""
+        self._write({'auth_kv': [[REG_KEY, json.dumps(registration)], [TOKEN_KEY, json.dumps(token)]]})
+
+
+class KiroWslCliStore(AuthStore):
+    """The Kiro CLI's store inside a running WSL distro, renewed from Windows.
+
+    It has its own client registration and refresh token -- it is a separate login of
+    the CLI, not a copy of the Windows one -- so it renews independently of the ``cli``
+    store. Only registered on Windows (`session._STORE_FACTORIES`): WSL is a Windows
+    feature, and inside WSL ksm reaches this very store directly as ``cli``.
+
+    **Never starts WSL**: a distro that is not running is skipped (`skip_reason`), and
+    `wsl.run_helper` re-checks that right before every call.
+    """
+
+    key = 'wsl-cli'
+    app_label = 'Kiro CLI (WSL)'
+
+    def __init__(
+        self,
+        config: Config,
+    ) -> None:
+        """
+        :param config: The process configuration; ``wsl_distro`` / ``wsl_timeout_seconds``
+            / ``db_timeout_seconds`` are read lazily, so CLI/env overrides already applied win.
+        """
+        self._config = config
+        #: The helper's ``probe`` reply, once `skip_reason` found the store usable.
+        self._probe: dict[str, Any] | None = None
+
+    @property
+    def distro(
+        self,
+    ) -> str:
+        """:return: The configured distro, else the user's default one (``''`` if none)."""
+        return self._config.wsl_distro or wsl.default_distro()
+
+    @property
+    def location(
+        self,
+    ) -> str:
+        db = (self._probe or {}).get('db') or WSL_DEFAULT_DB
+        return f'{self.distro}:{db}'
+
+    @property
+    def install_dir(
+        self,
+    ) -> Path:
+        # Informational only (log lines): presence is decided inside the distro by the
+        # probe, never through the \\wsl.localhost share, which would boot a stopped VM.
+        data_dir = str((self._probe or {}).get('data_dir') or '')
+        return Path(f'\\\\wsl.localhost\\{self.distro}\\', *[p for p in data_dir.split('/') if p])
+
+    def installed(
+        self,
+    ) -> bool:
+        return self.skip_reason() is None
+
+    def skip_reason(  # noqa: PLR0911 -- one early return per precondition, in check order
+        self,
+    ) -> str | None:
+        """Check, without ever starting WSL, that this store can be acted on.
+
+        In order: ``wsl.exe`` present, a distro to target (valid name), that distro
+        already running, the helper answering there (``python3`` present), and the Kiro
+        CLI's data directory existing in it.
+
+        :return: ``None`` if usable (the probe is kept for `location` / `open`), else why not.
+        """
+        self._probe = None
+        exe = wsl.wsl_exe()
+        if exe is None:
+            return 'WSL is not installed (wsl.exe not found)'
+        distro = self.distro
+        if not distro:
+            return 'no default WSL distro (set --wsl-distro / KIRO_WSL_DISTRO)'
+        try:
+            validate_wsl_distro(distro)
+        except ConfigurationError as e:
+            return str(e)
+        timeout = self._config.wsl_timeout_seconds
+        if distro not in wsl.running_distros(exe, timeout):
+            return f'WSL distro {distro!r} is not running (ksm never starts WSL)'
+        try:
+            probe = wsl.run_helper(exe, distro, {'op': 'probe'}, timeout)
+        except StoreError as e:
+            return str(e)
+        if probe.get('ok') is not True:
+            return f'the WSL helper failed in {distro!r}: {probe.get("error") or "unknown error"}'
+        if not probe.get('installed'):
+            return f'Kiro CLI not installed in {distro!r} ({probe.get("data_dir")} not found)'
+        self._probe = probe
+        return None
+
+    @contextlib.contextmanager
+    def open(
+        self,
+        *,
+        read_only: bool = False,
+    ) -> Iterator[KiroWslCliSession]:
+        """Open the store in the distro (no handle is held between requests).
+
+        :raises StoreError: The store cannot be acted on (see `skip_reason`).
+        """
+        if self._probe is None:
+            reason = self.skip_reason()
+            if reason is not None:
+                raise StoreError(reason)
+        exe = wsl.wsl_exe() or 'wsl.exe'
+        distro = self.distro
+        timeout = self._config.wsl_timeout_seconds
+
+        def call(request: dict[str, Any]) -> dict[str, Any]:
+            return wsl.run_helper(exe, distro, request, timeout)
+
+        yield KiroWslCliSession(call, read_only=read_only, db_timeout=self._config.db_timeout_seconds)

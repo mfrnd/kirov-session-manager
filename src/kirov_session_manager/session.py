@@ -74,11 +74,12 @@ Kiro CLI data store), KIRO_IDE_TOKEN_FILE / KIRO_IDE_PROFILE_FILE / KIRO_IDE_APP
 KIRO_REGION, KIRO_START_URL (used to self-heal after logout), KIRO_STATE
 (refresh-expiry sidecar file), KIRO_BROWSER (browser channel), KIRO_REFRESH_TTL_HOURS
 (the org's IdC session duration, default 8), KIRO_PROFILE_ARN (pin the Q Developer
-profile). OAuth scopes are not configurable: each Kiro app registers a fixed set
+profile), KIRO_WSL_DISTRO (Windows only: the distro of the wsl-cli store). OAuth
+scopes are not configurable: each Kiro app registers a fixed set
 (stores.CLI_SCOPES / IDE_SCOPES). Each setting has a matching CLI flag that wins over
 the env var (CLI > env > default): the data / SSO-instance settings are global and
 precede the subcommand (--cli-db, --ide-token-file, --ide-profile-file, --ide-app-dir,
---state, --refresh-profile, --region, --start-url, --browser), while
+--wsl-distro, --state, --refresh-profile, --region, --start-url, --browser), while
 --refresh-ttl-hours and --profile-arn are renew-scoped (they only affect a renewal).
 Run with the Kiro CLI closed so it does not lock the sqlite auth store.
 At the default log level secrets are never logged (only fingerprints and lengths).
@@ -149,11 +150,13 @@ from kirov_session_manager.misc import (
     require_https,
     sha12,
     validate_region,
+    validate_wsl_distro,
 )
 from kirov_session_manager.stores import (
     AuthStore,
     KiroCliStore,
     KiroIdeStore,
+    KiroWslCliStore,
     StoreSession,
 )
 
@@ -1848,6 +1851,47 @@ def _oidc_client(
     return boto3.client('sso-oidc', region_name=region, config=BotoConfig(signature_version=UNSIGNED))
 
 
+def _is_invalid_client(
+    err: BaseException | None,
+) -> bool:
+    """Whether a boto failure is Identity Center rejecting the client itself.
+
+    That is the one rejection a new client registration can fix (the PKCE login), so
+    `_renew_cycle` falls back to it instead of failing.
+
+    :param err: The exception raised by a boto3 call (``None`` if there was none).
+    :return: ``True`` for ``InvalidClientException`` (an expired or revoked client).
+    """
+    return isinstance(err, ClientError) and err.response.get('Error', {}).get('Code') == 'InvalidClientException'
+
+
+def _client_unusable(
+    reg: dict[str, Any],
+    now: datetime.datetime,
+) -> str | None:
+    """Why the stored client registration cannot be reused for a device flow, if it cannot.
+
+    A client whose secret expires before a device code minted now would (the device-code
+    lifetime) cannot finish the flow, so it counts as expired already. An absent or
+    unparseable expiry does not disqualify it: Identity Center has the last word
+    (see `_is_invalid_client`).
+
+    :param reg: The stored client registration record (``{}`` if none).
+    :param now: The current time (UTC).
+    :return: ``None`` if reusable, else the reason (for the log line).
+    """
+    if not (reg.get('client_id') and reg.get('client_secret')):
+        return 'no client registration found (post-logout?)'
+    raw = reg.get('client_secret_expires_at')
+    try:
+        expires = parse_expiry(raw) if raw else None
+    except (ValueError, TypeError, AttributeError):
+        expires = None
+    if expires is not None and expires <= now + datetime.timedelta(seconds=CONFIG.default_device_code_ttl_seconds):
+        return f'the stored client registration expired at {expires.isoformat(timespec="seconds")}'
+    return None
+
+
 def start_device_auth(
     region: str,
     client_id: str,
@@ -1868,9 +1912,10 @@ def start_device_auth(
             clientId=client_id, clientSecret=client_secret, startUrl=start_url
         )
     except (BotoCoreError, ClientError) as e:
+        # An invalid client never surfaces from here: `_renew_cycle` answers it with a
+        # new client registration (see `_is_invalid_client`).
         raise DeviceAuthError(
-            f'start-device-authorization failed: {e}\n'
-            f'The client registration may be expired -- re-run the Kiro login flow.',
+            f'start-device-authorization failed: {e}',
             retryable=_is_transient(e),
         ) from e
 
@@ -2155,6 +2200,16 @@ def parse_args(
         metavar='DIR',
         help="Kiro IDE's userData dir; only detects that the IDE is installed (env KIRO_IDE_APP_DIR).",
     )
+    if 'wsl-cli' in _STORE_FACTORIES:
+        ap.add_argument(
+            '--wsl-distro',
+            type=_wsl_distro,
+            metavar='NAME',
+            help=(
+                'WSL distro of the wsl-cli store (default: your default distro). Only acted on '
+                'while it is running -- ksm never starts WSL (env KIRO_WSL_DISTRO).'
+            ),
+        )
     ap.add_argument('--state', type=Path, metavar='PATH', help='Refresh-expiry sidecar file (env KIRO_STATE).')
     ap.add_argument(
         '--refresh-profile',
@@ -2174,21 +2229,18 @@ def parse_args(
             '(env KIRO_BROWSER, same choices).'
         ),
     )
-    # Store selection is opt-OUT: by default every known store is acted on. --no-cli
-    # and --no-ide each drop one; they are mutually exclusive because dropping both
-    # would leave nothing to do. Global (honoured by every subcommand), so they
-    # precede the subcommand.
-    target_group = ap.add_mutually_exclusive_group()
-    target_group.add_argument(
-        '--no-cli',
-        action='store_true',
-        help='Skip the Kiro CLI store (act on the IDE only). Cannot be combined with --no-ide.',
-    )
-    target_group.add_argument(
-        '--no-ide',
-        action='store_true',
-        help='Skip the Kiro IDE store (act on the CLI only). Cannot be combined with --no-cli.',
-    )
+    # Store selection is opt-OUT: by default every known store is acted on, and each
+    # --no-<store> flag drops one. Any combination is allowed except dropping them
+    # all (checked below, since that would leave nothing to do). Global (honoured by
+    # every subcommand), so they precede the subcommand. One flag per entry of
+    # _STORE_FACTORIES, so a new store gets its flag automatically.
+    for key in _STORE_FACTORIES:
+        ap.add_argument(
+            f'--no-{key}',
+            dest=_no_store_dest(key),
+            action='store_true',
+            help=f'Skip the `{key}` store (see `status` for what each store is).',
+        )
     sub = ap.add_subparsers(
         dest='command',
         required=True,
@@ -2293,7 +2345,21 @@ def parse_args(
         ),
     )
 
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if all(getattr(args, _no_store_dest(key)) for key in _STORE_FACTORIES):
+        ap.error(
+            'every store is excluded ('
+            + ' '.join(f'--no-{key}' for key in _STORE_FACTORIES)
+            + '), so there is nothing to act on'
+        )
+    return args
+
+
+def _no_store_dest(
+    key: str,
+) -> str:
+    """:return: The argparse attribute of the ``--no-<key>`` flag (e.g. ``no_cli``)."""
+    return 'no_' + key.replace('-', '_')
 
 
 #: Maps a store name to the backend that serves it.
@@ -2301,6 +2367,20 @@ _STORE_FACTORIES: dict[str, Callable[[Config], AuthStore]] = {
     'cli': KiroCliStore,
     'ide': KiroIdeStore,
 }
+if sys.platform == 'win32':
+    # WSL is a Windows feature, so the store (and its --no-wsl-cli / --wsl-distro flags)
+    # only exists there. Inside WSL, ksm reaches the same Kiro CLI store directly as `cli`.
+    _STORE_FACTORIES['wsl-cli'] = KiroWslCliStore
+
+
+def _wsl_distro(
+    raw: str,
+) -> str:
+    """argparse ``type=`` for ``--wsl-distro`` (see `validate_wsl_distro`)."""
+    try:
+        return validate_wsl_distro(raw)
+    except ConfigurationError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def _select_stores(
@@ -2308,19 +2388,15 @@ def _select_stores(
 ) -> list[AuthStore]:
     """Build the auth stores to act on: every store, minus any dropped by a --no-* flag.
 
-    Selection is opt-out -- the default is all stores (CLI and IDE). ``--no-cli`` /
-    ``--no-ide`` drop one each and are mutually exclusive (dropping both would select
-    nothing), which argparse enforces.
+    Selection is opt-out -- the default is all stores, in `_STORE_FACTORIES` order --
+    and each ``--no-<store>`` flag drops one. `parse_args` rejects dropping all of them.
 
-    :param args: Parsed CLI namespace (``no_cli`` / ``no_ide``, either possibly absent).
-    :return: One `AuthStore` per selected store, CLI before IDE.
+    :param args: Parsed CLI namespace (the ``no_<store>`` flags, any possibly absent).
+    :return: One `AuthStore` per selected store, in `_STORE_FACTORIES` order.
     """
-    names: list[str] = []
-    if not getattr(args, 'no_cli', False):
-        names.append('cli')
-    if not getattr(args, 'no_ide', False):
-        names.append('ide')
-    return [_STORE_FACTORIES[name](CONFIG) for name in names]
+    return [
+        factory(CONFIG) for key, factory in _STORE_FACTORIES.items() if not getattr(args, _no_store_dest(key), False)
+    ]
 
 
 def run_once(
@@ -2379,15 +2455,16 @@ def run_once(
 def _report_presence(
     store: AuthStore,
 ) -> bool:
-    """Log whether `store`'s owning app is installed, as one line per tool.
+    """Log whether `store` can be acted on, as one line per tool.
 
     :param store: The store to check.
-    :return: ``True`` if installed (caller should act on it); ``False`` to skip.
+    :return: ``True`` if usable (caller should act on it); ``False`` to skip.
     """
-    if store.installed():
+    reason = store.skip_reason()
+    if reason is None:
         log.info('%s: installed; store at %s', store.app_label, store.location)
         return True
-    log.info('%s: not installed (%s not found) -- skipping', store.app_label, store.install_dir)
+    log.info('%s: %s -- skipping', store.app_label, reason)
     return False
 
 
@@ -2451,10 +2528,10 @@ def _check_expiry_gate(
         # unless the profile actually needs work.
         _ensure_profile(token['access_token'], region, store)
         return True
-    if not (old_refresh and reg.get('client_id') and reg.get('client_secret')):
+    if not old_refresh or _client_unusable(reg, now) is not None:
         log.info(
             'refresh token still valid for ~%d min, but the access token cannot be refreshed '
-            'without the browser (no client registration or refresh token); renewing.',
+            'without the browser (no refresh token, or no usable client registration); renewing.',
             int(refresh_remaining),
         )
         return False
@@ -2471,6 +2548,36 @@ def _check_expiry_gate(
     _store_access_refresh(store, token, refreshed, region, now)
     log.info('SUCCESS')
     return True
+
+
+def _start_with_stored_client(
+    reg: dict[str, Any],
+    region: str,
+    start_url: str,
+) -> tuple[StartDeviceAuthorizationResponseTypeDef | None, str]:
+    """Start a device flow with the store's own client, if that client is still usable.
+
+    An absent or expired client is not tried at all, and one Identity Center rejects is
+    given up on: either way the caller registers a new client (the PKCE login) instead
+    of failing a renewal that a new client can complete.
+
+    :param reg: The stored client registration record (``{}`` if none).
+    :param region: AWS region of the sso-oidc endpoint.
+    :param start_url: The IAM Identity Center start URL.
+    :return: ``(device-authorization response, '')`` when the stored client works, else
+        ``(None, why it cannot be used)``.
+    :raises DeviceAuthError: start-device-authorization failed for another reason.
+    """
+    unusable = _client_unusable(reg, datetime.datetime.now(datetime.UTC))
+    if unusable is not None:
+        return None, unusable
+    log.info('[1/3] starting device authorization (reusing existing client)...')
+    try:
+        return start_device_auth(region, reg['client_id'], reg['client_secret'], start_url), ''
+    except DeviceAuthError as e:
+        if not _is_invalid_client(e.__cause__):
+            raise
+        return None, 'Identity Center rejected the stored client registration (expired or revoked)'
 
 
 def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts traceability
@@ -2517,11 +2624,9 @@ def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts trace
     _preflight_profile(start_url, headless=not args.headed)
 
     new_reg: dict[str, Any] | None = None  # set only when a PKCE login registered a new client
-    if reg.get('client_id') and reg.get('client_secret'):
-        # Registration present: reuse Kiro's own client via the device flow.
+    dev, unusable = _start_with_stored_client(reg, region, start_url)
+    if dev is not None:
         client_id, client_secret = reg['client_id'], reg['client_secret']
-        log.info('[1/3] starting device authorization (reusing existing client)...')
-        dev = start_device_auth(region, client_id, client_secret, start_url)
         verify_url = dev['verificationUriComplete']
         try:
             require_https(verify_url, 'device verification URL')
@@ -2566,14 +2671,15 @@ def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts trace
                 ) from e
             raise
     else:
-        # Registration wiped (e.g. after `kiro-cli logout`) or never present (a fresh
-        # IDE login): re-register the SAME way kiro-cli does -- a public client with the
-        # PKCE authorization_code + refresh_token grants -- and complete the flow via the
-        # dedicated profile. Verified: the Kiro backend accepts tokens minted this way,
-        # and the store persists the registration where its app expects it.
+        # No usable client: wiped (e.g. after `kiro-cli logout`), never present (a fresh
+        # IDE login), expired or rejected. Register a new one the SAME way kiro-cli does
+        # -- a public client with the PKCE authorization_code + refresh_token grants --
+        # and complete the flow via the dedicated profile. Verified: the Kiro backend
+        # accepts tokens minted this way, and the store persists the registration where
+        # its app expects it.
         log.warning(
-            'no client registration found (post-logout?); performing PKCE login '
-            'via the dedicated profile (headless=%s)...',
+            '%s; performing PKCE login via the dedicated profile (headless=%s)...',
+            unusable,
             not args.headed,
         )
         new_reg, resp = pkce_login(region, start_url, scopes, headless=not args.headed)
@@ -2892,11 +2998,13 @@ def _status_one(
 
     if reg:
         cid = reg.get('client_id', '')
+        unusable = _client_unusable(reg, datetime.datetime.now(datetime.UTC))
         log.info(
-            'client       : id=...%s  secret_expires_at=%s  oauth_flow=%s',
+            'client       : id=...%s  secret_expires_at=%s  oauth_flow=%s%s',
             cid[-8:] if cid else '?',
             reg.get('client_secret_expires_at', '?'),
             reg.get('oauth_flow', '?'),
+            '  -- NOT usable: the next `renew` registers a new client' if unusable else '',
         )
     else:
         log.info('client       : (no registration row -- post-logout)')
@@ -2979,6 +3087,8 @@ def _apply_cli_overrides(
         CONFIG.ide_profile_file = args.ide_profile_file
     if getattr(args, 'ide_app_dir', None) is not None:
         CONFIG.ide_app_dir = args.ide_app_dir
+    if getattr(args, 'wsl_distro', None) is not None:
+        CONFIG.wsl_distro = args.wsl_distro
     if getattr(args, 'browser', None) is not None:
         CONFIG.browser_channel = args.browser
     if getattr(args, 'refresh_ttl_hours', None) is not None:

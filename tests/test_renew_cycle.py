@@ -3,17 +3,20 @@
 import argparse
 import datetime
 import json
+import logging
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 from conftest import SAMPLE_REG, SAMPLE_TOKEN, write_store
 
 from kirov_session_manager import session, stores
 from kirov_session_manager.exceptions import (
     ApprovalTimeoutError,
+    DeviceAuthError,
     DeviceComplianceError,
     NoRefreshTokenError,
     ProfileNotReadyError,
@@ -187,6 +190,125 @@ def test_pkce_branch_writes_registration_row(
     assert session.run_once(ARGS) == 0
     rows = dict(sqlite3.connect(kiro_env.db).execute('SELECT key, value FROM auth_kv'))
     assert json.loads(rows[stores.REG_KEY])['client_id'] == 'client-id-NEW'
+
+
+def _client_error(
+    code: str,
+) -> ClientError:
+    return ClientError({'Error': {'Code': code, 'Message': 'x'}}, 'StartDeviceAuthorization')
+
+
+@pytest.fixture
+def pkce_ok(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[str]:
+    """Stub a successful PKCE login (a NEW client); returns the call log."""
+    calls: list[str] = []
+    new_reg = dict(SAMPLE_REG, client_id='client-id-NEW', client_secret_expires_at='2031-01-01T00:00:00+00:00')  # noqa: S106 -- an expiry date, not a secret
+
+    def fake_pkce(*_a: Any, **_k: Any) -> Any:
+        calls.append('pkce')
+        return new_reg, {'accessToken': 'access-B', 'refreshToken': 'refresh-B', 'expiresIn': 3600}
+
+    monkeypatch.setattr(session, 'pkce_login', fake_pkce)
+    return calls
+
+
+def _stored_reg(
+    db: Path,
+) -> dict[str, Any]:
+    reg: dict[str, Any] = json.loads(
+        dict(sqlite3.connect(db).execute('SELECT key, value FROM auth_kv'))[stores.REG_KEY]
+    )
+    return reg
+
+
+def test_expired_client_is_replaced_without_trying_it(
+    kiro_env: SimpleNamespace,
+    profile_live: None,
+    pkce_ok: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Regression: a store whose client registration had expired failed every renewal
+    with InvalidClientException ("Client is expired") instead of registering a new one."""
+    write_store(kiro_env.db, None, dict(SAMPLE_REG, client_secret_expires_at='2026-09-22T15:35:55Z'))  # noqa: S106 -- an expiry date, not a secret
+    monkeypatch.setattr(session, 'start_device_auth', lambda *_a: pytest.fail('an expired client must not be tried'))
+    with caplog.at_level(logging.WARNING):
+        assert session.run_once(ARGS) == 0
+    assert pkce_ok == ['pkce']
+    assert _stored_reg(kiro_env.db)['client_id'] == 'client-id-NEW'
+    assert _stored_token(kiro_env.db)['refresh_token'] == 'refresh-B'  # noqa: S105
+    assert 'the stored client registration expired at 2026-09-22T15:35:55' in caplog.text
+
+
+def test_client_rejected_by_identity_center_is_replaced(
+    kiro_env: SimpleNamespace,
+    profile_live: None,
+    pkce_ok: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client whose recorded expiry is still ahead but that Identity Center refuses
+    (revoked) gets the same recovery: the server has the last word."""
+
+    def rejected(*_a: Any) -> Any:
+        try:
+            raise _client_error('InvalidClientException')
+        except ClientError as e:
+            raise DeviceAuthError(f'start-device-authorization failed: {e}', retryable=False) from e
+
+    monkeypatch.setattr(session, 'start_device_auth', rejected)
+    assert session.run_once(ARGS) == 0
+    assert pkce_ok == ['pkce']
+    assert _stored_reg(kiro_env.db)['client_id'] == 'client-id-NEW'
+
+
+def test_other_device_auth_failures_still_fail(
+    kiro_env: SimpleNamespace,
+    profile_live: None,
+    pkce_ok: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def throttled(*_a: Any) -> Any:
+        try:
+            raise _client_error('ThrottlingException')
+        except ClientError as e:
+            raise DeviceAuthError(f'start-device-authorization failed: {e}', retryable=True) from e
+
+    monkeypatch.setattr(session, 'start_device_auth', throttled)
+    with pytest.raises(DeviceAuthError):
+        session.run_once(ARGS)
+    assert pkce_ok == []
+
+
+def test_client_unusable_reasons() -> None:
+    now = datetime.datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
+    ttl = datetime.timedelta(seconds=session.CONFIG.default_device_code_ttl_seconds)
+    assert session._client_unusable({}, now) == 'no client registration found (post-logout?)'
+    assert session._client_unusable({'client_id': 'c'}, now) is not None  # no secret
+    base = {'client_id': 'c', 'client_secret': 's'}
+    assert session._client_unusable(base, now) is None  # expiry unknown: Identity Center decides
+    assert session._client_unusable({**base, 'client_secret_expires_at': 'garbage'}, now) is None
+    assert session._client_unusable({**base, 'client_secret_expires_at': (now + 2 * ttl).isoformat()}, now) is None
+    # Expiring before a device code minted now would: as good as expired.
+    soon = {**base, 'client_secret_expires_at': (now + ttl / 2).isoformat()}
+    assert 'expired at' in (session._client_unusable(soon, now) or '')
+
+
+def test_check_expiry_skips_the_refresh_grant_with_an_expired_client(
+    kiro_env: SimpleNamespace,
+    profile_live: None,
+    pkce_ok: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The access-token refresh without the browser needs the client too: with an expired one
+    it is not even tried, and the cycle goes straight to a new client."""
+    token = dict(SAMPLE_TOKEN, expires_at=(datetime.datetime.now(UTC) - datetime.timedelta(minutes=1)).isoformat())
+    write_store(kiro_env.db, token, dict(SAMPLE_REG, client_secret_expires_at='2026-09-22T15:35:55Z'))  # noqa: S106 -- an expiry date, not a secret
+    session._record_refresh_mint('refresh-A', datetime.datetime.now(UTC))  # refresh token healthy
+    monkeypatch.setattr(session, 'refresh_access_token', lambda *_a: pytest.fail('doomed refresh grant'))
+    assert session.run_once(ARGS_GATED) == 0
+    assert pkce_ok == ['pkce']
 
 
 def test_preflight_fails_before_spending_a_device_code(

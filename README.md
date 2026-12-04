@@ -2,8 +2,9 @@
 
 Keep a **Kiro** IAM Identity Center (SSO-OIDC) session alive by minting a fresh
 refresh token hands-off, approving the browser consent through a dedicated Chrome
-profile. Works for both the **Kiro CLI** and the **Kiro IDE** — by default it renews
-whichever of them is installed; exclude one with `--no-cli` / `--no-ide` (see
+profile. Works for the **Kiro CLI** and the **Kiro IDE** — and, on Windows, for the
+**Kiro CLI inside a running WSL distro** — by default it renews whichever of them is
+installed; exclude any with `--no-cli` / `--no-ide` / `--no-wsl-cli` (see
 [Targets](#targets)).
 
 Kiro's refresh token does **not** rotate, so a running session dies once that token
@@ -14,23 +15,27 @@ the new token straight into Kiro's auth store, so the session keeps going. See
 
 ## Targets
 
-The tool renews one or more **auth stores**. By default it acts on **both** known
+The tool renews one or more **auth stores**. By default it acts on **all** known
 stores and simply skips whichever tool is not installed (logging one line per tool).
-Narrow it with the mutually-exclusive global flags `--no-cli` / `--no-ide`:
+Narrow it with the global `--no-<store>` flags (any combination, as long as one store
+is left):
 
 | Store (`key`) | What it renews | Where it reads/writes |
 | -- | -- | -- |
 | `cli` | the **Kiro CLI** session | `%LOCALAPPDATA%\Kiro-Cli\data.sqlite3` (Windows) / `~/.local/share/kiro-cli/data.sqlite3` (Linux) — SQLite `auth_kv` / `state` |
 | `ide` | the **Kiro IDE** session | `~/.aws/sso/cache/kiro-auth-token.json` (+ its `<clientIdHash>.json` registration) and the kiroAgent `profile.json` |
+| `wsl-cli` | the **Kiro CLI inside WSL** (Windows only) | `~/.local/share/kiro-cli/data.sqlite3` inside the distro (`--wsl-distro` / `KIRO_WSL_DISTRO`, default: your default distro) — written from inside the distro, via `wsl.exe` |
 
 "Installed" is detected from each tool's user directory (the CLI store's dir; the IDE's
-userData dir, `%APPDATA%\Kiro` / `~/.config/Kiro`). A `renew` or `status` with neither
-flag reports both tools and acts only on the ones present:
+userData dir, `%APPDATA%\Kiro` / `~/.config/Kiro`; for `wsl-cli`, the CLI's data dir
+inside the distro). A `renew` or `status` without `--no-*` flags reports every tool and
+acts only on the ones present:
 
 ```powershell
-uv run ksm renew                 # renew every installed store (CLI and/or IDE)
-uv run ksm --no-ide renew        # CLI only
-uv run ksm --no-cli renew        # IDE only
+uv run ksm renew                         # renew every installed store
+uv run ksm --no-ide --no-wsl-cli renew   # Windows CLI only
+uv run ksm --no-cli renew                # everything but the Windows CLI
+uv run ksm --wsl-distro Debian status    # the WSL store of another distro
 ```
 
 The `ide` store renews an existing IDE login and can also establish one from scratch:
@@ -45,12 +50,37 @@ fresh token on its next access-token refresh (verified against a live IDE).
 > popup — there is no need to reconnect or sign in again; the IDE continues with the
 > renewed session.
 
-Both stores share one IdC SSO session: they federate to the same Identity Center
-instance, so the single login held in the dedicated Chrome profile serves both — each
-just performs its own OIDC client authorization on top of it (no second browser
+All stores share one IdC SSO session: they federate to the same Identity Center
+instance, so the single login held in the dedicated Chrome profile serves them all —
+each just performs its own OIDC client authorization on top of it (no second browser
 login). Each keeps its **own** refresh token (different clients, and different
 scopes — the IDE registers a wider set), tracked independently. Multi-store runs are
-sequential, so the two never contend for the browser.
+sequential, so the stores never contend for the browser.
+
+### The `wsl-cli` store (Windows only)
+
+A Kiro CLI installed **inside WSL** is a separate login with its own store in the
+distro. On Windows, `ksm` renews it too — with the same dedicated Chrome profile — so a
+WSL distro needs neither its own browser nor its own SSO setup (which is what makes a
+renewal *inside* WSL hard, see [SSO on Linux / WSL](#sso-on-linux--wsl)).
+
+- **ksm never starts WSL.** The store is only acted on while its distro is already
+  running (checked with `wsl.exe -l --running -q`, which only lists); a stopped distro
+  is skipped with a log line. So a scheduled `renew` never boots the WSL VM behind your
+  back — it renews the WSL CLI whenever you are using WSL anyway.
+- **It needs `python3` in the distro** (any 3.8+, standard in Ubuntu images): the store
+  is read and written by a small helper `ksm` runs there (`wsl.exe --exec python3`),
+  so SQLite's own locking applies. Tokens pass over the helper's stdin/stdout only —
+  never on a command line, never through the `\\wsl.localhost` share.
+- **Its own client and refresh token**, like the `ide` store: it renews independently
+  of the Windows CLI (which may be excluded, logged out or not installed at all). The
+  one cost is one more headless consent per renewal of its refresh token.
+- The store exists only on Windows: inside WSL, `ksm` reaches the same CLI store as
+  `cli`, so `--no-wsl-cli` / `--wsl-distro` are not offered there.
+- Verified against a live distro: detection, skipping a stopped distro without starting
+  it, `status` through the bridge, and a renewal through it, after which `kiro-cli
+  whoami` in the distro reports the renewed session. The tests also cover a renewal end
+  to end (the real helper, with a stand-in for `wsl.exe`).
 
 ## Requirements
 
@@ -68,7 +98,8 @@ sequential, so the two never contend for the browser.
   compliance token via the Microsoft SSO extension; on Linux that role falls to
   **Microsoft Edge** (`--browser msedge`) — see [SSO on Linux / WSL](#sso-on-linux--wsl).
   If the chosen browser is not installed the tool says so and names the remedy.
-- **Kiro CLI** and/or **Kiro IDE** — the app whose session is being kept alive.
+- **Kiro CLI** and/or **Kiro IDE** — the app whose session is being kept alive. For the
+  `wsl-cli` store, the Kiro CLI and `python3` inside the WSL distro.
 
 ## Installation
 
@@ -212,8 +243,8 @@ not hold a lock on the SQLite auth store). `ksm` is a short alias for
 
 ```powershell
 uv run ksm renew                           # hands-off refresh of every installed store (headless)
-uv run ksm --no-ide renew                  # the Kiro CLI only
-uv run ksm --no-cli renew                  # the Kiro IDE only
+uv run ksm --no-ide --no-wsl-cli renew     # the Kiro CLI only
+uv run ksm --no-cli --no-wsl-cli renew     # the Kiro IDE only
 uv run ksm renew --headed                  # same, but show the browser
 uv run ksm renew --check-expiry 30         # browser renewal only if <30 min refresh-token life remains
 uv run ksm renew --schedule 15 --check-expiry 60  # daemon: poll every 15 min, renew when <60 min TTL
@@ -267,15 +298,16 @@ uv run ksm --cli-db D:\alt\data.sqlite3 --region eu-central-1 status
 uv run ksm renew --profile-arn arn:aws:codewhisperer:eu-central-1:123:profile/ABC
 ```
 
-Which stores to act on is chosen with the mutually-exclusive global flags `--no-cli` /
-`--no-ide` (default: both installed stores). The CLI store is one file, `--cli-db` /
+Which stores to act on is chosen with the global `--no-cli` / `--no-ide` /
+`--no-wsl-cli` flags (default: all installed stores). The CLI store is one file, `--cli-db` /
 `KIRO_CLI_DB` (`data.sqlite3`). Its IDE counterpart is `--ide-token-file` /
 `KIRO_IDE_TOKEN_FILE` (`kiro-auth-token.json`). The IDE's client registration
 (`<clientIdHash>.json`) and `kiro-connection.json` are read and written next to that file
 and need no setting of their own. The IDE keeps its profile elsewhere
 (`--ide-profile-file` / `KIRO_IDE_PROFILE_FILE`, the kiroAgent `profile.json`), and its
 userData dir is only used to detect that it is installed (`--ide-app-dir` /
-`KIRO_IDE_APP_DIR`). OAuth scopes are not configurable: each Kiro app registers a fixed
+`KIRO_IDE_APP_DIR`). On Windows, the `wsl-cli` store's distro is `--wsl-distro` /
+`KIRO_WSL_DISTRO` (default: your default WSL distro). OAuth scopes are not configurable: each Kiro app registers a fixed
 set (the IDE's is wider), and the tool uses that app's set whenever it has to register
 a client itself. The browser used for consent is set with `--browser` / `KIRO_BROWSER`
 (default `chrome`; `msedge` for Entra Conditional Access on Linux). Both accept the same
@@ -304,14 +336,14 @@ obvious which path produced it:
 2026-12-03T22:10:12+0100 DEBUG   [botocore] Making request for OperationModel(name=CreateToken) ...
 ```
 
-`[cli]` / `[ide]` mark everything done for that store — including the shared device,
+`[cli]` / `[ide]` / `[wsl-cli]` mark everything done for that store — including the shared device,
 PKCE and browser flows it runs — `[ksm]` marks the shared engine (scheduler, `setup`,
 the dedicated profile's preflight), and a library name such as `[botocore]` marks
 third-party output (only seen with `-v`).
 
 On an interactive terminal the level and the tag are colored, using only bright
 colors that stay readable on the black background of the default Windows consoles:
-`[cli]` bright cyan, `[ide]` bright magenta, `[ksm]` bright green, warnings yellow,
+`[cli]` bright cyan, `[ide]` bright magenta, `[wsl-cli]` bright blue, `[ksm]` bright green, warnings yellow,
 errors red; library tags and DEBUG lines keep the terminal's default color. Pipes,
 files and log collectors get plain text. `--color=auto|always|never` controls it
 (default `auto`); `always` forces color, e.g. for `ksm renew --color=always | less -R`.
@@ -372,6 +404,11 @@ integration out of the box). From WSL, only the no-browser refresh-token grant c
 work, and only when a valid refresh token already exists in that store. Note that the
 WSL and Windows CLI stores are **separate** (`~/.local/share/kiro-cli` vs
 `%LOCALAPPDATA%\Kiro-Cli`), so a renewal on one does not refresh the other.
+
+**The way to keep a WSL Kiro CLI alive is therefore from Windows:** run `ksm` on the
+Windows host and its [`wsl-cli` store](#the-wsl-cli-store-windows-only) renews the CLI
+inside the distro with the Windows browser and PRT — whenever that distro is running
+(ksm never starts it).
 
 ## Development
 

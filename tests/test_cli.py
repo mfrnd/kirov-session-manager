@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import SAMPLE_TOKEN, write_store
+from conftest import SAMPLE_REG, SAMPLE_TOKEN, write_store
 
 from kirov_session_manager import session
 from kirov_session_manager.exceptions import (
@@ -286,6 +286,16 @@ def test_cmd_status_logged_out(
 ) -> None:
     write_store(kiro_env.db, None, None)
     assert session.cmd_status(argparse.Namespace(no_probe=True)) == 0
+
+
+def test_cmd_status_flags_an_expired_client(
+    kiro_env: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    write_store(kiro_env.db, None, dict(SAMPLE_REG, client_secret_expires_at='2026-09-22T15:35:55Z'))  # noqa: S106 -- an expiry date, not a secret
+    with caplog.at_level(logging.INFO):
+        assert session.cmd_status(argparse.Namespace(no_probe=True)) == 0
+    assert 'NOT usable: the next `renew` registers a new client' in caplog.text
 
 
 def test_cmd_status_token_only_unparseable_expiry(
