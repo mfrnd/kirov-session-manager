@@ -5,8 +5,8 @@ minting a **fresh refresh token** and writing it into Kiro's local auth store,
 approving the required browser consent **hands‑off** through a dedicated Chrome
 profile.
 
-It renews one or more **auth stores**, selected with the mutually-exclusive `--no-cli`
-/ `--no-ide` flags (default: every installed store): the **Kiro CLI** store (`cli`) and
+It renews one or more **auth stores** (default: every installed store; each
+`--no-<store>` flag drops one): the **Kiro CLI** store (`cli`) and
 the **Kiro IDE** store (`ide`). Both hold the same kind of IAM Identity Center session
 against the same IdP; only the on‑disk layout differs, so a single renewal engine
 drives them through an `AuthStore` abstraction (see §4.2). The renewal flows, the
@@ -671,11 +671,13 @@ set (`default_scopes`: `CLI_SCOPES` for the CLI, the wider `IDE_SCOPES` for the 
 because scopes are a property of the app's client registration, not of the org, the
 user or the token (see §5.1).
 
-`session._select_stores` builds the stores to act on (default both; `--no-cli` /
-`--no-ide` drop one, mutually exclusive). `run_once` and `status` first check each
+`session._select_stores` builds the stores to act on (default all, in
+`_STORE_FACTORIES` order; each `--no-<store>` flag — generated from that table, so a new
+store gets one automatically — drops one, and excluding every store is a usage error).
+`run_once` and `status` first check each
 store's `installed()` (the CLI's store dir; the IDE's userData dir `ide_app_dir`, since
 its token under `~/.aws` is shared with the AWS CLI) and log one line per tool,
-skipping those not installed — so the default "both" is safe on a machine with only one
+skipping those not installed — so the default "all" is safe on a machine with only some
 of them. The dedicated Chrome profile and SSO login are shared, so `setup` is
 store‑neutral.
 
@@ -758,7 +760,7 @@ The remaining two only affect a renewal (nothing else reads them), so they are
 
 | Env var | CLI flag (scope) | Meaning | Default |
 | -- | -- | -- | -- |
-| — | `--no-cli` / `--no-ide` (global, mutually exclusive) | Which stores to act on; default is every installed store, each flag drops one | both |
+| — | `--no-cli` / `--no-ide` (global) | Which stores to act on; default is every installed store, each flag drops one (any combination except all of them) | all |
 | `KIRO_CLI_DB` | `--cli-db` (global) | Path to the Kiro **CLI**'s SQLite data store (`data.sqlite3`: the session token, the client registration and the Q Developer profile). Named for the store it belongs to, like `--no-cli` | `%LOCALAPPDATA%\Kiro-Cli\data.sqlite3` (Win) / `~/.local/share/kiro-cli/data.sqlite3` (Linux) |
 | `KIRO_IDE_TOKEN_FILE` | `--ide-token-file` (global) | Kiro **IDE** session token in the AWS SSO cache, the IDE counterpart of `--cli-db`. The client registration (`<clientIdHash>.json`) and `kiro-connection.json` are read and written next to it | `~/.aws/sso/cache/kiro-auth-token.json` |
 | `KIRO_IDE_PROFILE_FILE` | `--ide-profile-file` (global) | Kiro **IDE** Q Developer profile (kiroAgent `profile.json`) | `%APPDATA%\Kiro\…` (Win) / `~/.config/Kiro/…` (Linux) |

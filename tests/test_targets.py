@@ -1,4 +1,4 @@
-"""Store selection (--no-cli / --no-ide), presence detection, and the renewal loop."""
+"""Store selection (the --no-<store> flags), presence detection, and the renewal loop."""
 
 import argparse
 import contextlib
@@ -13,7 +13,7 @@ import pytest
 from kirov_session_manager import session, stores
 
 
-def test_no_flags_selects_both() -> None:
+def test_no_flags_selects_every_store() -> None:
     assert [s.key for s in session._select_stores(argparse.Namespace())] == ['cli', 'ide']
 
 
@@ -29,9 +29,18 @@ def test_no_ide_selects_cli_only() -> None:
     assert isinstance(selected[0], stores.KiroCliStore)
 
 
-def test_no_cli_and_no_ide_are_mutually_exclusive() -> None:
+def test_there_is_one_no_flag_per_store() -> None:
+    args = session.parse_args(['--no-ide', 'renew'])
+    assert {key: getattr(args, session._no_store_dest(key)) for key in session._STORE_FACTORIES} == {
+        'cli': False,
+        'ide': True,
+    }
+
+
+def test_excluding_every_store_is_an_error(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         session.parse_args(['--no-cli', '--no-ide', 'renew'])
+    assert 'every store is excluded' in capsys.readouterr().err
 
 
 class _RecordingSession(stores.StoreSession):

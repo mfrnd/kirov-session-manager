@@ -2174,21 +2174,18 @@ def parse_args(
             '(env KIRO_BROWSER, same choices).'
         ),
     )
-    # Store selection is opt-OUT: by default every known store is acted on. --no-cli
-    # and --no-ide each drop one; they are mutually exclusive because dropping both
-    # would leave nothing to do. Global (honoured by every subcommand), so they
-    # precede the subcommand.
-    target_group = ap.add_mutually_exclusive_group()
-    target_group.add_argument(
-        '--no-cli',
-        action='store_true',
-        help='Skip the Kiro CLI store (act on the IDE only). Cannot be combined with --no-ide.',
-    )
-    target_group.add_argument(
-        '--no-ide',
-        action='store_true',
-        help='Skip the Kiro IDE store (act on the CLI only). Cannot be combined with --no-cli.',
-    )
+    # Store selection is opt-OUT: by default every known store is acted on, and each
+    # --no-<store> flag drops one. Any combination is allowed except dropping them
+    # all (checked below, since that would leave nothing to do). Global (honoured by
+    # every subcommand), so they precede the subcommand. One flag per entry of
+    # _STORE_FACTORIES, so a new store gets its flag automatically.
+    for key in _STORE_FACTORIES:
+        ap.add_argument(
+            f'--no-{key}',
+            dest=_no_store_dest(key),
+            action='store_true',
+            help=f'Skip the `{key}` store (see `status` for what each store is).',
+        )
     sub = ap.add_subparsers(
         dest='command',
         required=True,
@@ -2293,7 +2290,21 @@ def parse_args(
         ),
     )
 
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if all(getattr(args, _no_store_dest(key)) for key in _STORE_FACTORIES):
+        ap.error(
+            'every store is excluded ('
+            + ' '.join(f'--no-{key}' for key in _STORE_FACTORIES)
+            + '), so there is nothing to act on'
+        )
+    return args
+
+
+def _no_store_dest(
+    key: str,
+) -> str:
+    """:return: The argparse attribute of the ``--no-<key>`` flag (e.g. ``no_cli``)."""
+    return 'no_' + key.replace('-', '_')
 
 
 #: Maps a store name to the backend that serves it.
@@ -2308,19 +2319,15 @@ def _select_stores(
 ) -> list[AuthStore]:
     """Build the auth stores to act on: every store, minus any dropped by a --no-* flag.
 
-    Selection is opt-out -- the default is all stores (CLI and IDE). ``--no-cli`` /
-    ``--no-ide`` drop one each and are mutually exclusive (dropping both would select
-    nothing), which argparse enforces.
+    Selection is opt-out -- the default is all stores, in `_STORE_FACTORIES` order --
+    and each ``--no-<store>`` flag drops one. `parse_args` rejects dropping all of them.
 
-    :param args: Parsed CLI namespace (``no_cli`` / ``no_ide``, either possibly absent).
-    :return: One `AuthStore` per selected store, CLI before IDE.
+    :param args: Parsed CLI namespace (the ``no_<store>`` flags, any possibly absent).
+    :return: One `AuthStore` per selected store, in `_STORE_FACTORIES` order.
     """
-    names: list[str] = []
-    if not getattr(args, 'no_cli', False):
-        names.append('cli')
-    if not getattr(args, 'no_ide', False):
-        names.append('ide')
-    return [_STORE_FACTORIES[name](CONFIG) for name in names]
+    return [
+        factory(CONFIG) for key, factory in _STORE_FACTORIES.items() if not getattr(args, _no_store_dest(key), False)
+    ]
 
 
 def run_once(

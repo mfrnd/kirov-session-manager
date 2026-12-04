@@ -14,9 +14,10 @@ the new token straight into Kiro's auth store, so the session keeps going. See
 
 ## Targets
 
-The tool renews one or more **auth stores**. By default it acts on **both** known
+The tool renews one or more **auth stores**. By default it acts on **all** known
 stores and simply skips whichever tool is not installed (logging one line per tool).
-Narrow it with the mutually-exclusive global flags `--no-cli` / `--no-ide`:
+Narrow it with the global `--no-<store>` flags (any combination, as long as one store
+is left):
 
 | Store (`key`) | What it renews | Where it reads/writes |
 | -- | -- | -- |
@@ -267,8 +268,8 @@ uv run ksm --cli-db D:\alt\data.sqlite3 --region eu-central-1 status
 uv run ksm renew --profile-arn arn:aws:codewhisperer:eu-central-1:123:profile/ABC
 ```
 
-Which stores to act on is chosen with the mutually-exclusive global flags `--no-cli` /
-`--no-ide` (default: both installed stores). The CLI store is one file, `--cli-db` /
+Which stores to act on is chosen with the global `--no-cli` / `--no-ide` flags
+(default: all installed stores). The CLI store is one file, `--cli-db` /
 `KIRO_CLI_DB` (`data.sqlite3`). Its IDE counterpart is `--ide-token-file` /
 `KIRO_IDE_TOKEN_FILE` (`kiro-auth-token.json`). The IDE's client registration
 (`<clientIdHash>.json`) and `kiro-connection.json` are read and written next to that file
