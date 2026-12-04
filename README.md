@@ -39,6 +39,12 @@ own way and writes the token, registration, and connection descriptor the IDE re
 Run renewals with the relevant Kiro app idle so it is not mid-refresh; it picks up the
 fresh token on its next access-token refresh (verified against a live IDE).
 
+> **Kiro IDE: a "Reconnect?" popup can be closed.** When `ksm` refreshes the IDE's
+> token in the background, the IDE may still show a **"Reconnect?"** popup for the
+> session it considered lapsed. Once `ksm` has written the fresh token, simply close the
+> popup — there is no need to reconnect or sign in again; the IDE continues with the
+> renewed session.
+
 Both stores share one IdC SSO session: they federate to the same Identity Center
 instance, so the single login held in the dedicated Chrome profile serves both — each
 just performs its own OIDC client authorization on top of it (no second browser
@@ -286,6 +292,41 @@ this tool writes are owner-only (`0600`) and written atomically. A diagnostic
 screenshot of an unconfirmed approval goes to the tool's data folder
 (`%LOCALAPPDATA%\kirov-session-manager\renew_approve_debug.png`), not the current
 directory.
+
+**Reading the log.** Every line carries a scope tag right after the level, so it is
+obvious which path produced it:
+
+```text
+2026-12-03T22:10:01+0100 INFO    [ksm] scheduler started: renewing every 15 min
+2026-12-03T22:10:01+0100 INFO    [cli] Kiro CLI: installed; store at ...\Kiro-Cli\data.sqlite3
+2026-12-03T22:10:02+0100 INFO    [cli] [1/3] starting device authorization (reusing existing client)...
+2026-12-03T22:10:09+0100 INFO    [ide] Kiro IDE: installed; store at ...\.aws\sso\cache\kiro-auth-token.json
+2026-12-03T22:10:12+0100 DEBUG   [botocore] Making request for OperationModel(name=CreateToken) ...
+```
+
+`[cli]` / `[ide]` mark everything done for that store — including the shared device,
+PKCE and browser flows it runs — `[ksm]` marks the shared engine (scheduler, `setup`,
+the dedicated profile's preflight), and a library name such as `[botocore]` marks
+third-party output (only seen with `-v`).
+
+On an interactive terminal the level and the tag are colored, using only bright
+colors that stay readable on the black background of the default Windows consoles:
+`[cli]` bright cyan, `[ide]` bright magenta, `[ksm]` bright green, warnings yellow,
+errors red; library tags and DEBUG lines keep the terminal's default color. Pipes,
+files and log collectors get plain text. `--color=auto|always|never` controls it
+(default `auto`); `always` forces color, e.g. for `ksm renew --color=always | less -R`.
+The standard [`NO_COLOR`](https://no-color.org) environment variable turns `auto` off.
+
+For log shippers or `jq`, `--log-json` writes one JSON object per line instead — the
+same information, machine-readable, and never colored:
+
+```json
+{"ts": "2026-12-03T22:10:02.114+01:00", "level": "INFO", "scope": "cli", "logger": "kirov_session_manager.session", "msg": "[1/3] starting device authorization (reusing existing client)..."}
+```
+
+An `exc` key carries the traceback when a record has one. JSON is never colored,
+whatever `--color` says. Like `-v`, both `--color` and `--log-json` work before or
+after the subcommand.
 
 The full list of variables, flags, and defaults is in
 [ARCHITECTURE.md](ARCHITECTURE.md#51-configuration-env-vars--cli-overrides).

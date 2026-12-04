@@ -233,7 +233,10 @@ stored as `{arn, name}` rather than the CLI's `{arn, profile_name}`.
 `kiro-auth-token.json` on every access‑token refresh (the new `accessToken` is written
 with `expiresAt` set to the write moment), and its **refresh token does not rotate** —
 identical to the CLI. So a freshly minted token written while the IDE is idle is picked
-up on its next refresh; renew with the IDE not mid‑refresh. A from‑scratch login is
+up on its next refresh; renew with the IDE not mid‑refresh. When the token is
+refreshed in the background this way, the IDE can still show a **"Reconnect?"** popup for
+the session it considered lapsed; it can simply be closed — no reconnect or sign‑in is
+needed, because the fresh token is already in place. A from‑scratch login is
 reproducible too: the registration filename is a deterministic
 `sha1(JSON.stringify({startUrl}))` (verified against the live file), so the tool writes
 the registration, token, and `kiro-connection.json` descriptor the IDE expects.
@@ -388,7 +391,7 @@ defaults → `KIRO_*` env vars via `Config.from_env`, plus the timing settings
 (no env mappings as of now); `session.CONFIG` is the
 process-wide instance — CLI args have no env counterparts today, and if one ever
 does, `main()` sets the field directly), **`misc.py`** (pure-stdlib utilities: `configure_logging`,
-`log_expected_failure`, `sha12`, `parse_expiry`, `free_port`), and
+`log_scope`, `log_expected_failure`, `sha12`, `parse_expiry`, `free_port`), and
 **`exceptions.py`** (the `ApplicationError` hierarchy, §7).
 
 Rather than catalog every function (the docstrings in `session.py` do that), this
@@ -517,6 +520,42 @@ on a *human‑recoverable* failure. `main` dispatches and hosts the **single**
 way up). `configure_logging` and `log_expected_failure` keep logging uniform — the latter
 emits one clean ERROR line (traceback only in verbose mode), keeping `log.error` out of
 `except` blocks (ruff TRY400).
+
+**Log scopes.** Every console line carries a `[scope]` tag between the level and the
+message: `[cli]` / `[ide]` for everything emitted during that store's pass, `[ksm]`
+for the shared engine, and the top‑level package name (e.g. `[botocore]`) for
+third‑party loggers. The scope lives in a context variable (`misc.log_scope`, set per
+store by `run_once`, `cmd_status` and start‑URL discovery) and is stamped onto each
+record by `misc.ScopeFilter` on the root handler. A logger per store was rejected: the
+device/PKCE/browser flows are shared code, so only a context variable tags *their*
+lines with the store they run for, and none of the call sites had to change. Context
+variables do not flow into plain threads; the one worker thread (the PKCE loopback
+server) does not log, and a future one that does must start via
+`contextvars.copy_context().run`.
+
+**Color.** On an interactive terminal `misc.ColorFormatter` colors the level and the
+scope tag (the message stays plain so it reads and copies cleanly); it pads before
+adding escape codes, so colored and plain lines align identically. The palette uses
+only the bright foregrounds (SGR 90–97): the default Windows consoles have a black
+background, on which the normal blue / magenta and "dim" are close to unreadable, and
+lines that need no emphasis (DEBUG, third‑party tags) keep the default foreground
+instead of being dimmed. A test pins that rule.
+`misc.use_color` applies the `--color` mode: `never` is off, `always` is on whatever
+the stream (an explicit request wins over `NO_COLOR`, as in git and ripgrep), and
+`auto` — the default — asks `misc.stream_supports_color`: only a TTY qualifies — never
+a pipe, file or log collector — and `NO_COLOR` (any non‑empty value, per no‑color.org)
+or `TERM=dumb` switch it off. On Windows it enables the console's
+`ENABLE_VIRTUAL_TERMINAL_PROCESSING` first; a console that refuses gets plain text
+rather than raw escape codes.
+
+**JSON lines.** `--log-json` swaps the formatter for `misc.JsonFormatter`: one object
+per record with `ts` (ISO 8601, milliseconds, local offset), `level`, `scope` (the same
+value as the `[scope]` tag — `ScopeFilter` still runs), `logger` and `msg`, plus `exc` /
+`stack` when present. It always disables color, whatever the terminal and even with
+`--color=always`: escape codes in
+machine‑readable output would corrupt the values a log shipper or `jq` reads. The
+choice is made once in `configure_logging` (JSON → plain text → color), so no call
+site knows about the output format.
 
 ### 4.1 Grounded consent selectors
 
@@ -729,6 +768,8 @@ The remaining two only affect a renewal (nothing else reads them), so they are
 | `KIRO_REGION` | `--region` (global) | Region (self‑heal fallback) | *(required when absent from the store)* |
 | `KIRO_START_URL` | `--start-url` (global) | IdC start URL (self‑heal fallback) | *(required when absent from the store)* |
 | `KIRO_BROWSER` | `--browser` (global) | Playwright browser channel for the dedicated profile (chrome / msedge / …); msedge is the PRT‑capable browser on Linux | `chrome` |
+| `NO_COLOR` | `--color=auto\|always\|never` (global or after the subcommand) | Color the log. `auto` colors only an interactive terminal and is turned off by `NO_COLOR` (any non‑empty value, per no‑color.org); `always` forces color and wins over `NO_COLOR`; `never` disables it | `auto` |
+| — | `--log-json` (global or after the subcommand) | Log one JSON object per line (`ts`, `level`, `scope`, `logger`, `msg`, `exc`); never colored, whatever `--color` says | text |
 | `KIRO_REFRESH_TTL_HOURS` | `--refresh-ttl-hours` (renew) | The org's IdC session duration — the refresh token's lifetime from mint | `8` |
 | `KIRO_PROFILE_ARN` | `--profile-arn` (renew) | Pin the Q Developer profile by ARN or profile name. It wins in every selected store: a store holding a different profile is switched (one warning per store: restart a running CLI/IDE). Applied on every cycle, including skipped ones. Empty → keep a stored profile, else the sole one, or the first with a warning | *(empty)* |
 
