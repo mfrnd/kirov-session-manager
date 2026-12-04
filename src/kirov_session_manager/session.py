@@ -1851,6 +1851,47 @@ def _oidc_client(
     return boto3.client('sso-oidc', region_name=region, config=BotoConfig(signature_version=UNSIGNED))
 
 
+def _is_invalid_client(
+    err: BaseException | None,
+) -> bool:
+    """Whether a boto failure is Identity Center rejecting the client itself.
+
+    That is the one rejection a new client registration can fix (the PKCE login), so
+    `_renew_cycle` falls back to it instead of failing.
+
+    :param err: The exception raised by a boto3 call (``None`` if there was none).
+    :return: ``True`` for ``InvalidClientException`` (an expired or revoked client).
+    """
+    return isinstance(err, ClientError) and err.response.get('Error', {}).get('Code') == 'InvalidClientException'
+
+
+def _client_unusable(
+    reg: dict[str, Any],
+    now: datetime.datetime,
+) -> str | None:
+    """Why the stored client registration cannot be reused for a device flow, if it cannot.
+
+    A client whose secret expires before a device code minted now would (the device-code
+    lifetime) cannot finish the flow, so it counts as expired already. An absent or
+    unparseable expiry does not disqualify it: Identity Center has the last word
+    (see `_is_invalid_client`).
+
+    :param reg: The stored client registration record (``{}`` if none).
+    :param now: The current time (UTC).
+    :return: ``None`` if reusable, else the reason (for the log line).
+    """
+    if not (reg.get('client_id') and reg.get('client_secret')):
+        return 'no client registration found (post-logout?)'
+    raw = reg.get('client_secret_expires_at')
+    try:
+        expires = parse_expiry(raw) if raw else None
+    except (ValueError, TypeError, AttributeError):
+        expires = None
+    if expires is not None and expires <= now + datetime.timedelta(seconds=CONFIG.default_device_code_ttl_seconds):
+        return f'the stored client registration expired at {expires.isoformat(timespec="seconds")}'
+    return None
+
+
 def start_device_auth(
     region: str,
     client_id: str,
@@ -1871,9 +1912,10 @@ def start_device_auth(
             clientId=client_id, clientSecret=client_secret, startUrl=start_url
         )
     except (BotoCoreError, ClientError) as e:
+        # An invalid client never surfaces from here: `_renew_cycle` answers it with a
+        # new client registration (see `_is_invalid_client`).
         raise DeviceAuthError(
-            f'start-device-authorization failed: {e}\n'
-            f'The client registration may be expired -- re-run the Kiro login flow.',
+            f'start-device-authorization failed: {e}',
             retryable=_is_transient(e),
         ) from e
 
@@ -2486,10 +2528,10 @@ def _check_expiry_gate(
         # unless the profile actually needs work.
         _ensure_profile(token['access_token'], region, store)
         return True
-    if not (old_refresh and reg.get('client_id') and reg.get('client_secret')):
+    if not old_refresh or _client_unusable(reg, now) is not None:
         log.info(
             'refresh token still valid for ~%d min, but the access token cannot be refreshed '
-            'without the browser (no client registration or refresh token); renewing.',
+            'without the browser (no refresh token, or no usable client registration); renewing.',
             int(refresh_remaining),
         )
         return False
@@ -2506,6 +2548,36 @@ def _check_expiry_gate(
     _store_access_refresh(store, token, refreshed, region, now)
     log.info('SUCCESS')
     return True
+
+
+def _start_with_stored_client(
+    reg: dict[str, Any],
+    region: str,
+    start_url: str,
+) -> tuple[StartDeviceAuthorizationResponseTypeDef | None, str]:
+    """Start a device flow with the store's own client, if that client is still usable.
+
+    An absent or expired client is not tried at all, and one Identity Center rejects is
+    given up on: either way the caller registers a new client (the PKCE login) instead
+    of failing a renewal that a new client can complete.
+
+    :param reg: The stored client registration record (``{}`` if none).
+    :param region: AWS region of the sso-oidc endpoint.
+    :param start_url: The IAM Identity Center start URL.
+    :return: ``(device-authorization response, '')`` when the stored client works, else
+        ``(None, why it cannot be used)``.
+    :raises DeviceAuthError: start-device-authorization failed for another reason.
+    """
+    unusable = _client_unusable(reg, datetime.datetime.now(datetime.UTC))
+    if unusable is not None:
+        return None, unusable
+    log.info('[1/3] starting device authorization (reusing existing client)...')
+    try:
+        return start_device_auth(region, reg['client_id'], reg['client_secret'], start_url), ''
+    except DeviceAuthError as e:
+        if not _is_invalid_client(e.__cause__):
+            raise
+        return None, 'Identity Center rejected the stored client registration (expired or revoked)'
 
 
 def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts traceability
@@ -2552,11 +2624,9 @@ def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts trace
     _preflight_profile(start_url, headless=not args.headed)
 
     new_reg: dict[str, Any] | None = None  # set only when a PKCE login registered a new client
-    if reg.get('client_id') and reg.get('client_secret'):
-        # Registration present: reuse Kiro's own client via the device flow.
+    dev, unusable = _start_with_stored_client(reg, region, start_url)
+    if dev is not None:
         client_id, client_secret = reg['client_id'], reg['client_secret']
-        log.info('[1/3] starting device authorization (reusing existing client)...')
-        dev = start_device_auth(region, client_id, client_secret, start_url)
         verify_url = dev['verificationUriComplete']
         try:
             require_https(verify_url, 'device verification URL')
@@ -2601,14 +2671,15 @@ def _renew_cycle(  # noqa: PLR0915 -- one linear pipeline; splitting hurts trace
                 ) from e
             raise
     else:
-        # Registration wiped (e.g. after `kiro-cli logout`) or never present (a fresh
-        # IDE login): re-register the SAME way kiro-cli does -- a public client with the
-        # PKCE authorization_code + refresh_token grants -- and complete the flow via the
-        # dedicated profile. Verified: the Kiro backend accepts tokens minted this way,
-        # and the store persists the registration where its app expects it.
+        # No usable client: wiped (e.g. after `kiro-cli logout`), never present (a fresh
+        # IDE login), expired or rejected. Register a new one the SAME way kiro-cli does
+        # -- a public client with the PKCE authorization_code + refresh_token grants --
+        # and complete the flow via the dedicated profile. Verified: the Kiro backend
+        # accepts tokens minted this way, and the store persists the registration where
+        # its app expects it.
         log.warning(
-            'no client registration found (post-logout?); performing PKCE login '
-            'via the dedicated profile (headless=%s)...',
+            '%s; performing PKCE login via the dedicated profile (headless=%s)...',
+            unusable,
             not args.headed,
         )
         new_reg, resp = pkce_login(region, start_url, scopes, headless=not args.headed)
@@ -2927,11 +2998,13 @@ def _status_one(
 
     if reg:
         cid = reg.get('client_id', '')
+        unusable = _client_unusable(reg, datetime.datetime.now(datetime.UTC))
         log.info(
-            'client       : id=...%s  secret_expires_at=%s  oauth_flow=%s',
+            'client       : id=...%s  secret_expires_at=%s  oauth_flow=%s%s',
             cid[-8:] if cid else '?',
             reg.get('client_secret_expires_at', '?'),
             reg.get('oauth_flow', '?'),
+            '  -- NOT usable: the next `renew` registers a new client' if unusable else '',
         )
     else:
         log.info('client       : (no registration row -- post-logout)')

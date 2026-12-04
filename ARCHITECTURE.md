@@ -81,9 +81,9 @@ flowchart TD
     grant --> same["new access token,<br/>SAME refresh token (does not rotate)"]
     same --> writeA["write token + verify"] --> ensureA["ensure Q Developer profile"] --> doneA(["done"])
 
-    browser["fresh browser authorization in the dedicated Chrome profile"] --> which{"client registration present?"}
+    browser["fresh browser authorization in the dedicated Chrome profile"] --> which{"usable client registration?"}
     which -->|yes| dev["device‑authorization flow<br/>(reuse the existing client)"]
-    which -->|"no (logged out / fresh)"| pkce["PKCE authorization‑code flow<br/>(register a new client the store's way)"]
+    which -->|"no (logged out / fresh / expired / rejected)"| pkce["PKCE authorization‑code flow<br/>(register a new client the store's way)"]
     dev --> mint["mint a BRAND‑NEW refresh + access token"]
     pkce --> mint
     mint --> writeB["write token (+ registration) + verify"] --> track["track this token's refresh expiry (sidecar, keyed by fingerprint)"] --> ensureB["ensure Q Developer profile"] --> doneB(["done"])
@@ -119,7 +119,7 @@ sequenceDiagram
         S->>K: write token, then re-read to verify
     else refresh token exhausted / untracked / logged out
         Note over S,B: ensure the shared SSO session (silent, device PRT) once
-        alt client registration present
+        alt usable client registration
             S->>O: start device authorization
             O-->>S: device code + verification URL
             S->>B: open URL, click consent
@@ -265,10 +265,10 @@ boots a stopped WSL VM. Instead the SQLite work happens **inside** the distro (�
 ```mermaid
 flowchart TD
     entry["kirov-session-manager (kirov_session_manager/session.py)"]
-    entry -->|"read region / start_url / scopes<br/>(from the store, else flag/env;<br/>scopes else the app's fixed set)"| branch{registration present?}
+    entry -->|"read region / start_url / scopes<br/>(from the store, else flag/env;<br/>scopes else the app's fixed set)"| branch{usable registration?}
 
     branch -->|yes| dev["DEVICE AUTHORIZATION FLOW<br/>(reuse Kiro's existing client)"]
-    branch -->|"no (post-logout)"| pkce["PKCE AUTHORIZATION-CODE FLOW<br/>(self-register like kiro-cli)"]
+    branch -->|"no (post-logout / expired / rejected)"| pkce["PKCE AUTHORIZATION-CODE FLOW<br/>(self-register like kiro-cli)"]
 
     dev --> sda["start-device-authorization<br/>→ verificationUriComplete"]
     sda --> approve["approve in DEDICATED Chrome profile<br/>(click consent buttons)"]
@@ -287,10 +287,16 @@ flowchart TD
 
 ### 3.1 Two flows, one goal
 
-- **Device Authorization flow** (registration present — the normal case). The device
+- **Device Authorization flow** (a usable registration — the normal case). The device
   flow needs no redirect URI, so Kiro's **already‑registered client is reused as‑is**;
   only the **token row** is rewritten. Least disruptive.
-- **PKCE authorization‑code flow** (registration missing — after `kiro-cli logout`).
+- **PKCE authorization‑code flow** (no usable registration — after `kiro-cli logout`,
+  on a first login, or when the client has expired or Identity Center rejects it).
+  A client registration expires too (`client_secret_expires_at`, months after it was
+  made), and an expired one cannot be renewed in place, only replaced. So
+  `_client_unusable` does not even try a client that expires before a device code
+  minted now would (the device-code lifetime, 10 min), and an `InvalidClientException`
+  from start-device-authorization (`_is_invalid_client`) leads here as well.
   The tool **re‑registers a public client the same way kiro-cli does**
   (`authorization_code` + `refresh_token` grants, a loopback `redirect_uri`, the
   `issuer_url`, and the same scopes), drives the `/authorize` consent, and captures
@@ -905,10 +911,11 @@ managers on the way up.
      `start_device_auth` — fails in seconds without stranding an orphaned device code at
      Identity Center. An inconclusive probe does not block the renewal; the consent
      walker has its own grounded detection.
-  4. Branch:
-     - **Registration present** → `start_device_auth` → approve (`approve_in_dedicated`)
+  4. Branch (`_start_with_stored_client`):
+     - **Usable registration** → `start_device_auth` → approve (`approve_in_dedicated`)
        → `poll_token`.
-     - **Registration missing** → `pkce_login` (new client + token).
+     - **None, expired, or rejected** (`InvalidClientException`) → `pkce_login` (new
+       client + token).
   5. Build the new token row and write it, together with the new registration in the
      PKCE case (`write_login`, one transaction for the CLI). Writes are upserts, so a
      missing row is recreated.

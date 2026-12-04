@@ -28,7 +28,7 @@ SAMPLE_TOKEN: dict[str, Any] = {
 SAMPLE_REG: dict[str, Any] = {
     'client_id': 'client-id-A',
     'client_secret': 'client-secret-A',
-    'client_secret_expires_at': '2026-10-19T14:08:21Z',
+    'client_secret_expires_at': '2030-10-19T14:08:21Z',  # a usable client: not expired
     'oauth_flow': 'Pkce',
     'region': 'eu-central-1',
     'scopes': ['codewhisperer:completions'],

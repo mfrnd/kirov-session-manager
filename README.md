@@ -78,8 +78,9 @@ renewal *inside* WSL hard, see [SSO on Linux / WSL](#sso-on-linux--wsl)).
 - The store exists only on Windows: inside WSL, `ksm` reaches the same CLI store as
   `cli`, so `--no-wsl-cli` / `--wsl-distro` are not offered there.
 - Verified against a live distro: detection, skipping a stopped distro without starting
-  it, and `status` through the bridge. A renewal through it is covered by the tests (the
-  real helper, with a stand-in for `wsl.exe`).
+  it, `status` through the bridge, and a renewal through it, after which `kiro-cli
+  whoami` in the distro reports the renewed session. The tests also cover a renewal end
+  to end (the real helper, with a stand-in for `wsl.exe`).
 
 ## Requirements
 
