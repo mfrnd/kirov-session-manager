@@ -47,7 +47,7 @@ def _decode(
 ) -> str:
     """Decode ``wsl.exe`` output: UTF-16LE when redirected (unless ``WSL_UTF8=1``), else UTF-8."""
     text = raw.decode('utf-16-le', errors='replace') if b'\x00' in raw else raw.decode('utf-8', errors='replace')
-    return text.lstrip('\ufeff')  # cspell:ignore ufeff
+    return text.lstrip('\ufeff')
 
 
 def running_distros(

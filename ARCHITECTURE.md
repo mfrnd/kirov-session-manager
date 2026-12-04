@@ -339,7 +339,6 @@ Access** policy requires a *compliant device*. On Windows, Chrome proves that by
 presenting the device's **Primary Refresh Token**, which it obtains through the
 policy‑force‑installed **Microsoft "Single Sign On" extension**
 (`ppnbnpeolgkicgegkbkbjmhlideopiji`, see `ExtensionInstallForcelist`).
-<!-- cspell:ignore ppnbnpeolgkicgegkbkbjmhlideopiji -->
 
 Playwright's default switch list is tuned for hermetic test browsers and disables
 exactly that machinery, so an otherwise‑correct login dead‑ends on the Conditional
@@ -700,7 +699,7 @@ Three backends implement it:
   **ksm never starts WSL.** `skip_reason` checks, in order and without booting
   anything: `wsl.exe` exists, a distro is configured (`--wsl-distro` /
   `KIRO_WSL_DISTRO`) or set as the default (read from the registry,
-  `HKCU\…\Lxss\DefaultDistribution`, not via `wsl.exe`), the name is valid, the distro <!-- cspell:ignore HKCU -->
+  `HKCU\…\Lxss\DefaultDistribution`, not via `wsl.exe`), the name is valid, the distro
   is **already running** (`wsl.exe -l --running -q`, which only lists), the helper
   answers (`python3` exists), and the CLI's data dir exists there. `wsl.run_helper`
   repeats the running check right before every call. What remains is a window of a few
@@ -810,7 +809,7 @@ never clobbers the env value). Every env var has a matching flag.
 
 The flags fall into two scopes. **Global** flags identify the system the tool
 operates on — data locations, the SSO instance, and which store(s) to act on
-(`--no-cli` / `--no-ide` / `--no-wsl-cli`) — and are honoured by every
+(`--no-cli` / `--no-ide` / `--no-wsl-cli`) — and are honored by every
 subcommand, so they **precede the subcommand**: `ksm --cli-db PATH renew`.
 The remaining two only affect a renewal (nothing else reads them), so they are
 **`renew`‑scoped**, alongside `--headed` / `--check-expiry` / `--schedule`:

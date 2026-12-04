@@ -1,11 +1,22 @@
 # cspell configuration -- spell-check the project's own sources.
-# `words` covers the SSO/OIDC/Kiro jargon that recurs across the project. Strings
-# quoted verbatim from the German consent pages are NOT listed here: the checker is
-# switched off around them (`cspell:disable` / `cspell:enable`) so that one-off
-# foreign wording does not become project vocabulary.
-# The list is kept exhaustive so that `cspell lint --locale en-US` reports zero
-# issues on a clean tree: any hit is then a real misspelling -- which is what makes
-# it usable for catching British spellings.
+#
+# Where a word that cspell does not know goes, from widest to narrowest scope:
+#   1. `words`: vocabulary that recurs across the project (SSO/OIDC/Kiro jargon, the
+#      tooling's own terms). Words cspell's built-in dictionaries know are not repeated.
+#   2. `overrides`: a word confined to one Markdown file, so the documents carry no
+#      checker comments.
+#   3. One `# cspell:ignore` line at the top of a code file for a word confined to that
+#      file. It applies to the whole file wherever it stands, so the top is where it
+#      says so honestly.
+#   4. `ignoreRegExpList`: text that is syntax rather than words (escape sequences,
+#      extension IDs), matched by pattern instead of listed word by word.
+#   5. `cspell:disable` / `cspell:enable` around one odd passage -- the strings quoted
+#      verbatim from the German consent pages -- so that foreign wording does not become
+#      project vocabulary.
+# Together they keep `cspell lint --locale en-US` at zero issues on a clean tree: any
+# hit is then a real misspelling. Its en-US dictionary still accepts some British
+# forms, so the ones this project has had are listed in `flagWords`, which cspell
+# always reports.
 version: '0.2'
 language: en
 ignorePaths:
@@ -15,27 +26,25 @@ ignorePaths:
   - LICENSE
   - sched.log*
   - sched.out*
+ignoreRegExpList:
+  # ANSI SGR escapes in string literals, which would otherwise glue onto the next word.
+  - '/\\x1b\[[0-9;]*m/g'
+  # \uXXXX escapes in string literals, which would otherwise read as a word.
+  - '/\\u[0-9a-fA-F]{4}/g'
+  # Chrome extension IDs: 32 letters from a to p.
+  - '/\b[a-p]{32}\b/g'
 words:
   # project / tooling jargon
-  - automatable
-  - autonumber
   - autouse
   - delenv
   - distros
   - Forcelist
-  - FORCELIST
   - preflights
-  - SUBKEY
   - LXSS
-  - unlaunchable
   - awsccc
-  - awscccp
   - awsui
   - AADSTS
-  - Cloudscape
   - dsregcmd
-  - testid
-  - testids
   - fromisoformat
   - isoformat
   - stdlib
@@ -44,43 +53,53 @@ words:
   - botocore
   - codewhisperer
   - dataclass
-  - docstring
-  - docstrings
-  - domcontentloaded
-  - FURB
-  - isort
-  - Intune
-  - mccabe
   - mfrnd
-  - pycodestyle
-  - pylint
-  - pyupgrade
-  - refurb
-  - tryceratops
   - kiro
   - kirocli
   - kiroagent
   - localappdata
-  - regfile
   - mypy
   - noqa
   - pkce
-  - addopts
   - caplog
+  - capsys
   - excinfo
-  - pycache
   - pytest
-  - testpaths
   - pyproject
   - retryability
   - sched
   - sess
-  - dbwriteerror
   - SonarQube
-  - SSOOIDC
   - taskassist
-  - undecryptable
   - unparseable
-  - USERPROFILE
   - venv
-  - winget
+# The lists below hold words valid in one file only, and forbidden ones, so this file
+# must not check them itself (cspell:disable runs to EOF).
+# cspell:disable
+overrides:
+  - filename: ARCHITECTURE.md
+    words:
+      - autonumber
+      - contextvars
+      - docstrings
+      - HKCU
+      - undecryptable
+      - unlaunchable
+      - upserts
+      - USERPROFILE
+  - filename: README.md
+    words:
+      - Intune
+      - winget
+flagWords:
+  # British spellings this project has had (American English throughout)
+  - behaviour
+  - behaviours
+  - colour
+  - colours
+  - coloured
+  - honour
+  - honours
+  - honoured
+  - modelled
+  - modelling

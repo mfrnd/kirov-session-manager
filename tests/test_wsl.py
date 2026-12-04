@@ -161,7 +161,6 @@ def test_launcher_runs_the_helper_end_to_end(distro_home: Path) -> None:
 
 
 def test_decode_handles_utf16_and_utf8() -> None:
-    # cspell:ignore ufeff
     assert wsl._decode('\ufeffUbuntu-22.04\r\n'.encode('utf-16-le')) == 'Ubuntu-22.04\r\n'
     assert wsl._decode(b'Ubuntu\n') == 'Ubuntu\n'
 

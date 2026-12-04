@@ -43,7 +43,7 @@ def test_approve_approved_after_clicking(
     assert 'clicked the approve control: confirm the user code' in caplog.text
 
 
-def test_every_approve_selector_is_modelled_by_the_fake_page(
+def test_every_approve_selector_is_modeled_by_the_fake_page(
     kiro_env: SimpleNamespace,
     fake_browser: SimpleNamespace,
 ) -> None:

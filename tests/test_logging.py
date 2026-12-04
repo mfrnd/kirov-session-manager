@@ -1,5 +1,6 @@
 """Log presentation: the per-line scope tag ([ksm] / [cli] / [ide] / library name)."""
 
+# cspell:ignore connectionpool ünïcødé
 import argparse
 import contextlib
 import datetime

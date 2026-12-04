@@ -1,3 +1,4 @@
+# cspell:ignore addopts FURB isort mccabe pycodestyle pylint pyupgrade refurb testpaths tryceratops
 [project]
 name = "kirov-session-manager"
 version = "1.0.0"
