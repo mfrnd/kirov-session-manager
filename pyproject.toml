@@ -1,7 +1,7 @@
 # cspell:ignore addopts FURB isort mccabe pycodestyle pylint pyupgrade refurb testpaths tryceratops
 [project]
 name = "kirov-session-manager"
-version = "1.0.0"
+version = "1.1.0"
 description = "Keep an AWS Kiro CLI SSO-OIDC session alive: mint fresh refresh tokens hands-off via a dedicated Chrome profile"
 readme = "README.md"
 license = { file = "LICENSE" }
