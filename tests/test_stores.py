@@ -1,5 +1,6 @@
 """The auth-store abstraction and its backends (read/write round-trips, presence)."""
 
+# cspell:ignore dbwriteerror
 import hashlib
 import json
 import sqlite3

@@ -15,6 +15,7 @@ by reading it back through the same handle, so the verification is identical for
 backend.
 """
 
+# cspell:ignore regfile
 from __future__ import annotations
 
 import contextlib

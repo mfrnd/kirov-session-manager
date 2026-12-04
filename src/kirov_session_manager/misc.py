@@ -3,6 +3,7 @@ session-renewal tool: logging setup/helpers, secret fingerprinting, ISO-8601
 parsing, a loopback-port picker, owner-only atomic JSON files and input validators.
 Pure stdlib -- boto/playwright specifics stay in session.py."""
 
+# cspell:ignore conhost
 from __future__ import annotations
 
 import contextlib
@@ -94,7 +95,7 @@ class ScopeFilter(logging.Filter):
 
 
 #: The ``--color`` choices: ``auto`` colors only an interactive terminal that can show
-#: it (and honours ``NO_COLOR`` / ``TERM=dumb``), ``always`` forces color (e.g. for
+#: it (and honors ``NO_COLOR`` / ``TERM=dumb``), ``always`` forces color (e.g. for
 #: ``less -R``), ``never`` turns it off. The common GNU/git/ripgrep spelling.
 COLOR_MODES = ('auto', 'always', 'never')
 

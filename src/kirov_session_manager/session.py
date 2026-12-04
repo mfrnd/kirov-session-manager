@@ -89,6 +89,7 @@ deliberate and useful when diagnosing auth failures; treat verbose output as sec
 Exit codes: 0 = success, non-zero = failure.
 """
 
+# cspell:ignore automatable awscccp domcontentloaded SSOOIDC SUBKEY
 from __future__ import annotations
 
 import argparse
@@ -256,7 +257,6 @@ SUCCESS_SELECTOR = '[data-testid="consent-success-component"]'
 #: satisfied. Without it the IdP federation step of the IdC login dead-ends on the
 #: block page (see `DEVICE_COMPLIANCE_ERROR_CODES`) -- a successful sign-in that is
 #: then refused.
-# cspell:ignore ppnbnpeolgkicgegkbkbjmhlideopiji
 SSO_EXTENSION_ID = 'ppnbnpeolgkicgegkbkbjmhlideopiji'
 #: Chrome policy key listing the extensions the org force-installs.
 _FORCELIST_SUBKEY = r'SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist'
@@ -2169,7 +2169,7 @@ def parse_args(
     )
     # --- Global config overrides: one per KIRO_* env var, CLI winning over env
     # (see _apply_cli_overrides). These identify the system the tool operates on --
-    # data locations plus the SSO instance -- and every subcommand honours them, so
+    # data locations plus the SSO instance -- and every subcommand honors them, so
     # they live on the top-level parser and precede the subcommand:
     #   kirov-session-manager --cli-db PATH --region REGION renew
     # Default is None so "not given" is distinguishable from an explicit value.
@@ -2231,7 +2231,7 @@ def parse_args(
     )
     # Store selection is opt-OUT: by default every known store is acted on, and each
     # --no-<store> flag drops one. Any combination is allowed except dropping them
-    # all (checked below, since that would leave nothing to do). Global (honoured by
+    # all (checked below, since that would leave nothing to do). Global (honored by
     # every subcommand), so they precede the subcommand. One flag per entry of
     # _STORE_FACTORIES, so a new store gets its flag automatically.
     for key in _STORE_FACTORIES:
@@ -2523,7 +2523,7 @@ def _check_expiry_gate(
             args.check_expiry,
             (access_remaining or 0) // 60,
         )
-        # A skipped cycle must still honour a changed --profile-arn pin (and restore a
+        # A skipped cycle must still honor a changed --profile-arn pin (and restore a
         # wiped profile); the stored access token is valid, and nothing is called
         # unless the profile actually needs work.
         _ensure_profile(token['access_token'], region, store)
