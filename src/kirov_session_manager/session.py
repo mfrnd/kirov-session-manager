@@ -74,11 +74,12 @@ Kiro CLI data store), KIRO_IDE_TOKEN_FILE / KIRO_IDE_PROFILE_FILE / KIRO_IDE_APP
 KIRO_REGION, KIRO_START_URL (used to self-heal after logout), KIRO_STATE
 (refresh-expiry sidecar file), KIRO_BROWSER (browser channel), KIRO_REFRESH_TTL_HOURS
 (the org's IdC session duration, default 8), KIRO_PROFILE_ARN (pin the Q Developer
-profile). OAuth scopes are not configurable: each Kiro app registers a fixed set
+profile), KIRO_WSL_DISTRO (Windows only: the distro of the wsl-cli store). OAuth
+scopes are not configurable: each Kiro app registers a fixed set
 (stores.CLI_SCOPES / IDE_SCOPES). Each setting has a matching CLI flag that wins over
 the env var (CLI > env > default): the data / SSO-instance settings are global and
 precede the subcommand (--cli-db, --ide-token-file, --ide-profile-file, --ide-app-dir,
---state, --refresh-profile, --region, --start-url, --browser), while
+--wsl-distro, --state, --refresh-profile, --region, --start-url, --browser), while
 --refresh-ttl-hours and --profile-arn are renew-scoped (they only affect a renewal).
 Run with the Kiro CLI closed so it does not lock the sqlite auth store.
 At the default log level secrets are never logged (only fingerprints and lengths).
@@ -149,11 +150,13 @@ from kirov_session_manager.misc import (
     require_https,
     sha12,
     validate_region,
+    validate_wsl_distro,
 )
 from kirov_session_manager.stores import (
     AuthStore,
     KiroCliStore,
     KiroIdeStore,
+    KiroWslCliStore,
     StoreSession,
 )
 
@@ -2155,6 +2158,16 @@ def parse_args(
         metavar='DIR',
         help="Kiro IDE's userData dir; only detects that the IDE is installed (env KIRO_IDE_APP_DIR).",
     )
+    if 'wsl-cli' in _STORE_FACTORIES:
+        ap.add_argument(
+            '--wsl-distro',
+            type=_wsl_distro,
+            metavar='NAME',
+            help=(
+                'WSL distro of the wsl-cli store (default: your default distro). Only acted on '
+                'while it is running -- ksm never starts WSL (env KIRO_WSL_DISTRO).'
+            ),
+        )
     ap.add_argument('--state', type=Path, metavar='PATH', help='Refresh-expiry sidecar file (env KIRO_STATE).')
     ap.add_argument(
         '--refresh-profile',
@@ -2312,6 +2325,20 @@ _STORE_FACTORIES: dict[str, Callable[[Config], AuthStore]] = {
     'cli': KiroCliStore,
     'ide': KiroIdeStore,
 }
+if sys.platform == 'win32':
+    # WSL is a Windows feature, so the store (and its --no-wsl-cli / --wsl-distro flags)
+    # only exists there. Inside WSL, ksm reaches the same Kiro CLI store directly as `cli`.
+    _STORE_FACTORIES['wsl-cli'] = KiroWslCliStore
+
+
+def _wsl_distro(
+    raw: str,
+) -> str:
+    """argparse ``type=`` for ``--wsl-distro`` (see `validate_wsl_distro`)."""
+    try:
+        return validate_wsl_distro(raw)
+    except ConfigurationError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def _select_stores(
@@ -2386,15 +2413,16 @@ def run_once(
 def _report_presence(
     store: AuthStore,
 ) -> bool:
-    """Log whether `store`'s owning app is installed, as one line per tool.
+    """Log whether `store` can be acted on, as one line per tool.
 
     :param store: The store to check.
-    :return: ``True`` if installed (caller should act on it); ``False`` to skip.
+    :return: ``True`` if usable (caller should act on it); ``False`` to skip.
     """
-    if store.installed():
+    reason = store.skip_reason()
+    if reason is None:
         log.info('%s: installed; store at %s', store.app_label, store.location)
         return True
-    log.info('%s: not installed (%s not found) -- skipping', store.app_label, store.install_dir)
+    log.info('%s: %s -- skipping', store.app_label, reason)
     return False
 
 
@@ -2986,6 +3014,8 @@ def _apply_cli_overrides(
         CONFIG.ide_profile_file = args.ide_profile_file
     if getattr(args, 'ide_app_dir', None) is not None:
         CONFIG.ide_app_dir = args.ide_app_dir
+    if getattr(args, 'wsl_distro', None) is not None:
+        CONFIG.wsl_distro = args.wsl_distro
     if getattr(args, 'browser', None) is not None:
         CONFIG.browser_channel = args.browser
     if getattr(args, 'refresh_ttl_hours', None) is not None:

@@ -21,10 +21,12 @@ words:
   - autonumber
   - autouse
   - delenv
+  - distros
   - Forcelist
   - FORCELIST
   - preflights
   - SUBKEY
+  - LXSS
   - unlaunchable
   - awsccc
   - awscccp

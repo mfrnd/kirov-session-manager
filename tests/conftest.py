@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 
 import pytest
 
-from kirov_session_manager import session, stores
+from kirov_session_manager import session, stores, wsl
 
 SAMPLE_TOKEN: dict[str, Any] = {
     'access_token': 'access-A',
@@ -36,6 +36,17 @@ SAMPLE_REG: dict[str, Any] = {
 
 
 SAMPLE_PROFILE = {'arn': 'arn:aws:codewhisperer:eu-central-1:111:profile/AAA', 'profile_name': 'SampleProfile'}
+
+
+@pytest.fixture(autouse=True)
+def _no_real_wsl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Never let a test reach the host's real WSL: ``wsl.exe`` reads as absent, so the
+    ``wsl-cli`` store (registered on Windows) skips as "WSL is not installed". Tests of
+    the store and the bridge patch `wsl` explicitly."""
+    monkeypatch.setattr(wsl, 'wsl_exe', lambda: None)
+    monkeypatch.setattr(wsl, 'default_distro', lambda: '')
 
 
 def write_store(

@@ -21,18 +21,20 @@ and `exceptions.py`.
 ### Architecture at a glance
 
 High level: one renewal engine drives the shared browser/OIDC machinery and writes
-through an `AuthStore`, of which there are two backends (details in §4.2).
+through an `AuthStore`, of which there are three backends (details in §4.2).
 
 ```mermaid
 flowchart TD
-    cli["CLI — main / parse_args<br/>(--no-cli / --no-ide)"] --> engine["renewal engine<br/>run_once → _renew_cycle (session.py)"]
+    cli["CLI — main / parse_args<br/>(--no-cli / --no-ide / --no-wsl-cli)"] --> engine["renewal engine<br/>run_once → _renew_cycle (session.py)"]
     engine --> browser["dedicated Chrome profile<br/>+ consent automation (Playwright)"]
     engine --> oidc["SSO‑OIDC bootstrap calls<br/>(boto3, unsigned)"]
     engine --> store["AuthStore / StoreSession<br/>(stores.py)"]
     store --> cliStore["KiroCliStore"]
     store --> ideStore["KiroIdeStore"]
+    store --> wslStore["KiroWslCliStore<br/>(Windows only)"]
     cliStore --> cliDisk[("Kiro CLI<br/>SQLite auth_kv / state")]
     ideStore --> ideDisk[("Kiro IDE<br/>AWS SSO token cache JSON")]
+    wslStore -->|"wsl.exe --exec python3<br/>(wsl.py → wsl_helper.py)"| wslDisk[("Kiro CLI in a running WSL distro<br/>SQLite auth_kv / state")]
     browser --> idp["IAM Identity Center → Entra IdP"]
     oidc --> idp
 ```
@@ -240,6 +242,21 @@ needed, because the fresh token is already in place. A from‑scratch login is
 reproducible too: the registration filename is a deterministic
 `sha1(JSON.stringify({startUrl}))` (verified against the live file), so the tool writes
 the registration, token, and `kiro-connection.json` descriptor the IDE expects.
+
+### 2.2 The Kiro CLI inside WSL (`wsl-cli`, Windows only)
+
+A Kiro CLI installed in a WSL distro is the same app with the same SQLite layout (§2),
+under the distro's `~/.local/share/kiro-cli/data.sqlite3` (`$XDG_DATA_HOME` aware). It
+is a **separate login**: its own client registration, its own refresh token. Renewing it
+*inside* WSL fails at the browser consent (no managed‑device PRT there; see the README's
+"SSO on Linux / WSL"), so the Windows host renews it through the `wsl-cli` store, with
+the Windows browser and PRT. The store only exists on Windows; inside WSL the same file
+is simply the `cli` store.
+
+Reading and writing that file from Windows over `\\wsl.localhost\<distro>\…` was
+rejected: that share is a 9P network file system on which SQLite's locking is not
+reliable (a concurrent Kiro CLI in the distro could corrupt the store), and touching it
+boots a stopped WSL VM. Instead the SQLite work happens **inside** the distro (§4.2).
 
 ---
 
@@ -522,7 +539,7 @@ emits one clean ERROR line (traceback only in verbose mode), keeping `log.error`
 `except` blocks (ruff TRY400).
 
 **Log scopes.** Every console line carries a `[scope]` tag between the level and the
-message: `[cli]` / `[ide]` for everything emitted during that store's pass, `[ksm]`
+message: `[cli]` / `[ide]` / `[wsl-cli]` for everything emitted during that store's pass, `[ksm]`
 for the shared engine, and the top‑level package name (e.g. `[botocore]`) for
 third‑party loggers. The scope lives in a context variable (`misc.log_scope`, set per
 store by `run_once`, `cmd_status` and start‑URL discovery) and is stamped onto each
@@ -539,7 +556,9 @@ adding escape codes, so colored and plain lines align identically. The palette u
 only the bright foregrounds (SGR 90–97): the default Windows consoles have a black
 background, on which the normal blue / magenta and "dim" are close to unreadable, and
 lines that need no emphasis (DEBUG, third‑party tags) keep the default foreground
-instead of being dimmed. A test pins that rule.
+instead of being dimmed. A test pins that rule. `[wsl-cli]` is bright blue, a sibling
+of the Windows CLI's cyan (bright white would barely stand out from the text, and
+bright yellow is taken by warnings).
 `misc.use_color` applies the `--color` mode: `never` is off, `always` is on whatever
 the stream (an explicit request wins over `NO_COLOR`, as in git and ripgrep), and
 `auto` — the default — asks `misc.stream_supports_color`: only a TTY qualifies — never
@@ -645,7 +664,7 @@ model is the Kiro CLI's own snake_case JSON shape (`access_token`, `refresh_toke
 translates to and from it, and the engine verifies a write by reading it back through
 the same handle, so the verification is identical for every backend.
 
-Two backends implement it:
+Three backends implement it:
 
 - **`KiroCliStore` / `KiroCliSession`** — the CLI's SQLite `auth_kv` / `state` tables.
   The CLI's on‑disk shape *is* the canonical model, so there is no mapping. `open()`
@@ -655,6 +674,37 @@ Two backends implement it:
   maps the profile `{arn, name}` ↔ `{arn, profile_name}`, and writes atomically while
   **preserving the IDE‑only token fields** (`clientIdHash` / `authMethod` / `provider`)
   so the file stays one the IDE accepts.
+- **`KiroWslCliStore` / `KiroWslCliSession`** — the CLI's store inside a WSL distro
+  (§2.2), Windows only. Same rows and model as `KiroCliSession` (the row parsing is
+  shared: `_parse_kv_value` / `_parse_profile_value`), but every access is a request to
+  **`wsl_helper.py`**, run in the distro by **`wsl.py`** as
+  `wsl.exe -d <distro> --exec python3 -c <launcher>`. The launcher is the helper's
+  source, base64‑encoded into an `exec(…)` one‑liner with no space or double quote, so
+  Windows argument quoting cannot alter it, and `--exec` runs it without a shell.
+  Requests and replies are JSON on stdin / stdout, so **tokens never appear on a command
+  line** (visible to other processes) or on the Windows file system. The helper is
+  stdlib‑only and Python 3.8+, opens the database with `mode=ro` for read‑only callers,
+  only writes the token / registration / profile rows, and writes each request in one
+  transaction (`write_login` sends both rows in one). Its replies classify failures
+  (`missing` / `locked` / `corrupt` / `usage` / `error`), which the session maps like
+  the CLI backend: only `locked` is retryable. One `read` request snapshots all three
+  records; every write drops the snapshot, so the engine's read‑back verification
+  really reads the store again.
+
+  **ksm never starts WSL.** `skip_reason` checks, in order and without booting
+  anything: `wsl.exe` exists, a distro is configured (`--wsl-distro` /
+  `KIRO_WSL_DISTRO`) or set as the default (read from the registry,
+  `HKCU\…\Lxss\DefaultDistribution`, not via `wsl.exe`), the name is valid, the distro <!-- cspell:ignore HKCU -->
+  is **already running** (`wsl.exe -l --running -q`, which only lists), the helper
+  answers (`python3` exists), and the CLI's data dir exists there. `wsl.run_helper`
+  repeats the running check right before every call. What remains is a window of a few
+  milliseconds between that check and the call: a distro stopped exactly then would be
+  started again by the call. That window is accepted.
+
+  Separate client and refresh token rather than a copy of the Windows CLI's: a copy
+  would couple the stores (nothing to copy with `--no-cli` or no Windows CLI, a shared
+  fate on revocation or logout, a client shared by two installs, ordering logic in the
+  engine). The cost is one extra headless consent per refresh‑token lifetime.
 
 A logged‑out store has no client registration to reuse, so **every backend can mint a
 session from scratch** via the PKCE flow (register a public client, authorize in the
@@ -674,10 +724,11 @@ user or the token (see §5.1).
 `session._select_stores` builds the stores to act on (default all, in
 `_STORE_FACTORIES` order; each `--no-<store>` flag — generated from that table, so a new
 store gets one automatically — drops one, and excluding every store is a usage error).
-`run_once` and `status` first check each
-store's `installed()` (the CLI's store dir; the IDE's userData dir `ide_app_dir`, since
-its token under `~/.aws` is shared with the AWS CLI) and log one line per tool,
-skipping those not installed — so the default "all" is safe on a machine with only some
+`run_once` and `status` first ask each
+store's `skip_reason()` (by default: is it `installed()` — the CLI's store dir; the IDE's
+userData dir `ide_app_dir`, since its token under `~/.aws` is shared with the AWS CLI;
+the `wsl-cli` store's checks above) and log one line per tool,
+skipping those that cannot be acted on — so the default "all" is safe on a machine with only some
 of them. The dedicated Chrome profile and SSO login are shared, so `setup` is
 store‑neutral.
 
@@ -685,8 +736,9 @@ store‑neutral.
 store under `%LOCALAPPDATA%\Kiro-Cli` (Windows) or `~/.local/share/kiro-cli` (Linux),
 the IDE userData under `%APPDATA%\Kiro` or `~/.config/Kiro`, this tool's own data under
 `%LOCALAPPDATA%\…` or `$XDG_DATA_HOME/…`; the IDE SSO token stays under `~/.aws` on
-both. The one Windows‑only path (the `winreg` force‑install lookup) is guarded by
-`sys.platform` so it is a no‑op — and type‑checks — off Windows. The full gate suite
+both. The Windows‑only paths (the `winreg` force‑install and default‑distro lookups,
+the `wsl-cli` store, which `_STORE_FACTORIES` only registers on Windows) are guarded by
+`sys.platform` so they are absent or a no‑op — and type‑check — off Windows. The full gate suite
 passes on Windows and under WSL (Ubuntu). **Only Windows is tested end to end**,
 though: a live renewal on Linux/WSL is **untested and expected to fail**, because the
 browser consent is not portable to WSL (no managed‑device PRT there) — see the
@@ -718,7 +770,7 @@ Run with `uv` so the venv/deps resolve automatically:
 
 ```console
 uv run ksm renew                     # hands-off refresh of every installed store (headless) -- the normal entry point
-uv run ksm --no-ide renew            # the Kiro CLI only (--no-cli for the IDE only)
+uv run ksm --no-ide --no-wsl-cli renew   # the Kiro CLI only (any combination of --no-<store>)
 uv run ksm renew --headed            # watch the browser
 uv run ksm renew --check-expiry 30   # browser renewal only if <30 min REFRESH-token life remains
 uv run ksm renew --schedule 15 --check-expiry 60   # daemon: poll every 15 min (< the 60-min window; see 8)
@@ -752,7 +804,7 @@ never clobbers the env value). Every env var has a matching flag.
 
 The flags fall into two scopes. **Global** flags identify the system the tool
 operates on — data locations, the SSO instance, and which store(s) to act on
-(`--no-cli` / `--no-ide`) — and are honoured by every
+(`--no-cli` / `--no-ide` / `--no-wsl-cli`) — and are honoured by every
 subcommand, so they **precede the subcommand**: `ksm --cli-db PATH renew`.
 The remaining two only affect a renewal (nothing else reads them), so they are
 **`renew`‑scoped**, alongside `--headed` / `--check-expiry` / `--schedule`:
@@ -760,11 +812,12 @@ The remaining two only affect a renewal (nothing else reads them), so they are
 
 | Env var | CLI flag (scope) | Meaning | Default |
 | -- | -- | -- | -- |
-| — | `--no-cli` / `--no-ide` (global) | Which stores to act on; default is every installed store, each flag drops one (any combination except all of them) | all |
+| — | `--no-cli` / `--no-ide` / `--no-wsl-cli` (global; the last on Windows only) | Which stores to act on; default is every installed store, each flag drops one (any combination except all of them) | all |
 | `KIRO_CLI_DB` | `--cli-db` (global) | Path to the Kiro **CLI**'s SQLite data store (`data.sqlite3`: the session token, the client registration and the Q Developer profile). Named for the store it belongs to, like `--no-cli` | `%LOCALAPPDATA%\Kiro-Cli\data.sqlite3` (Win) / `~/.local/share/kiro-cli/data.sqlite3` (Linux) |
 | `KIRO_IDE_TOKEN_FILE` | `--ide-token-file` (global) | Kiro **IDE** session token in the AWS SSO cache, the IDE counterpart of `--cli-db`. The client registration (`<clientIdHash>.json`) and `kiro-connection.json` are read and written next to it | `~/.aws/sso/cache/kiro-auth-token.json` |
 | `KIRO_IDE_PROFILE_FILE` | `--ide-profile-file` (global) | Kiro **IDE** Q Developer profile (kiroAgent `profile.json`) | `%APPDATA%\Kiro\…` (Win) / `~/.config/Kiro/…` (Linux) |
 | `KIRO_IDE_APP_DIR` | `--ide-app-dir` (global) | Kiro **IDE** userData dir, used only to detect the IDE is installed | `%APPDATA%\Kiro` (Win) / `~/.config/Kiro` (Linux) |
+| `KIRO_WSL_DISTRO` | `--wsl-distro` (global; Windows only) | WSL distro of the `wsl-cli` store (§2.2); validated as a distro name. Only acted on while running — never started | the default WSL distro |
 | `KIRO_STATE` | `--state` (global) | Sidecar file tracking the refresh token's expiry (fingerprint + mint time + TTL) | `%LOCALAPPDATA%\kirov-session-manager\refresh-state.json` |
 | `KIRO_REFRESH_PROFILE` | `--refresh-profile` (global) | Dedicated Chrome profile dir | `%LOCALAPPDATA%\kirov-session-manager\chrome-profile` |
 | `KIRO_REGION` | `--region` (global) | Region (self‑heal fallback) | *(required when absent from the store)* |
