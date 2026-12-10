@@ -79,7 +79,9 @@ flowchart TD
     acc -->|yes| skip(["skip — nothing minted"])
     acc -->|no| grant["refresh_token grant (no browser)"]
     grant --> same["new access token,<br/>SAME refresh token (does not rotate)"]
-    same --> writeA["write token + verify"] --> ensureA["ensure Q Developer profile"] --> doneA(["done"])
+    same --> extended{"new access token survives<br/>to the next cycle?"}
+    extended -->|"no (the still-valid token came back)"| browser
+    extended -->|yes| writeA["write token + verify"] --> ensureA["ensure Q Developer profile"] --> doneA(["done"])
 
     browser["fresh browser authorization in the dedicated Chrome profile"] --> which{"usable client registration?"}
     which -->|yes| dev["device‑authorization flow<br/>(reuse the existing client)"]
@@ -903,7 +905,9 @@ managers on the way up.
      token** decides: if it outlives the next cycle (`--schedule`, plus a minute) the
      cycle is skipped. If not, it is refreshed with the refresh‑token grant (no browser),
      because Kiro may drop an already‑expired token row at startup. Only a rejected
-     refresh grant, or a missing client/refresh token, falls through to a full renewal.
+     refresh grant, a grant that does not carry the access token past the next cycle
+     (IAM Identity Center can hand back the still-valid token with only its remaining
+     lifetime), or a missing client/refresh token falls through to a full renewal.
   3. **Preflight** the dedicated profile (`_preflight_profile` → `probe_profile_session`):
      an expired SSO session is the one precondition no retry can fix, and checking it
      here — *after* the gate, so a skipped cycle stays free, and *before*

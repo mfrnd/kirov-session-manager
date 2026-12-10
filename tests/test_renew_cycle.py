@@ -429,6 +429,28 @@ def test_rejected_access_refresh_falls_back_to_full_authorization(
     assert _stored_token(kiro_env.db)['refresh_token'] == 'refresh-B'  # noqa: S105
 
 
+def test_non_extending_access_refresh_falls_back_to_full_authorization(
+    kiro_env: SimpleNamespace,
+    device_flow_ok: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A grant that hands back the still-valid token (remaining lifetime only) is no refresh."""
+    now = datetime.datetime.now(UTC)
+    token = dict(SAMPLE_TOKEN)
+    token['expires_at'] = (now + datetime.timedelta(minutes=13)).isoformat()
+    write_store(kiro_env.db, token, dict(SAMPLE_REG))
+    session._record_refresh_mint('refresh-A', now)
+    monkeypatch.setattr(
+        session,
+        'refresh_access_token',
+        lambda *_a: {'accessToken': 'access-same', 'refreshToken': 'refresh-A', 'expiresIn': 780},
+    )
+
+    args = argparse.Namespace(check_expiry=60, headed=False, schedule=15)
+    assert session.run_once(args) == 0
+    assert _stored_token(kiro_env.db)['refresh_token'] == 'refresh-B'  # noqa: S105
+
+
 def test_empty_store_reports_logged_out_not_cold_start(
     kiro_env: SimpleNamespace,
     device_flow_ok: None,

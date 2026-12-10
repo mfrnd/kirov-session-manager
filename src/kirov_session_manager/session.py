@@ -2052,9 +2052,10 @@ def _store_access_refresh(
         _record_refresh_mint(refresh, now)
     _ensure_profile(access, region, store)
     log.info(
-        'access token refreshed without browser authorization; expires_at=%s (~%ds)',
+        'access token refreshed without browser authorization; expires_at=%s (~%ds); refresh token rotated? %s',
         stored['expires_at'],
         int((parse_expiry(stored['expires_at']) - now).total_seconds()),
+        rotated,
     )
 
 
@@ -2480,8 +2481,9 @@ def _check_expiry_gate(
     Looks at both token clocks. A healthy refresh token plus an access token that
     survives to the next cycle skips the cycle outright; a healthy refresh token with a
     soon-to-expire access token is refreshed without the browser. Everything else
-    (refresh token near its ceiling, untracked, or the refresh grant rejected) falls
-    through to a full authorization.
+    (refresh token near its ceiling, untracked, the refresh grant rejected, or a grant
+    that does not carry the access token past the next cycle) falls through to a full
+    authorization.
 
     :param args: Parsed CLI namespace (``check_expiry``, ``schedule``).
     :param store: The open store session to write a refreshed access token through.
@@ -2546,8 +2548,19 @@ def _check_expiry_gate(
         log.info('the refresh token could not be used; running the full browser authorization.')
         return False
     _store_access_refresh(store, token, refreshed, region, now)
-    log.info('SUCCESS')
-    return True
+    # IAM Identity Center may answer the grant with the still-valid access token and
+    # its REMAINING lifetime rather than a fresh one; that token would then lapse
+    # before the next cycle, so it does not count as a refresh.
+    still_due, access_remaining = _access_refresh_due(token, args.schedule, now)
+    if still_due:
+        log.warning(
+            'the refresh grant did not extend the access token (still expires in ~%d min, '
+            'before the next check); running the full browser authorization instead.',
+            (access_remaining or 0) // 60,
+        )
+    else:
+        log.info('SUCCESS')
+    return not still_due
 
 
 def _start_with_stored_client(
