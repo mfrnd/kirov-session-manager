@@ -266,8 +266,9 @@ success and non-zero on failure (`130` for Ctrl+C); the full taxonomy is in
 [ARCHITECTURE.md](ARCHITECTURE.md#7-safety--correctness-properties).
 The expiry gate protects both clocks: a healthy refresh token avoids an expensive
 browser authorization, while an access token that will expire before the next cycle
-is refreshed directly with the refresh-token grant. If Kiro removed its token row,
-the next cycle performs a full recovery.
+is refreshed directly with the refresh-token grant. If that grant does not extend the
+access token past the next cycle, the same cycle falls back to a full authorization.
+If Kiro removed its token row, the next cycle performs a full recovery.
 
 Before it announces its loop, the scheduler checks the dedicated profile once — and logs
 it in if its session has lapsed, so a daemon that used to be dead on arrival now starts
